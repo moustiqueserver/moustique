@@ -422,6 +422,34 @@ func (ua *UserAuth) SetCredits(username string, amount int64) error {
 	return ua.Save()
 }
 
+// superadminUsername is the reserved username that is allowed to access the
+// ADMIN/* endpoints (the /superadmin panel). It must exist as a regular user
+// (see UserAuth) with its own password - there is no separate admin password.
+const superadminUsername = "superadmin"
+
+// extractBasicAuth parses the "Authorization: Basic ..." header from an HTTP
+// request and returns the decoded username/password. ok is false if the
+// header is missing or malformed.
+func extractBasicAuth(req *http.Request) (username, password string, ok bool) {
+	authHeader := req.Header.Get("Authorization")
+	const prefix = "Basic "
+	if authHeader == "" || !strings.HasPrefix(authHeader, prefix) {
+		return "", "", false
+	}
+
+	decoded, err := base64.StdEncoding.DecodeString(authHeader[len(prefix):])
+	if err != nil {
+		return "", "", false
+	}
+
+	credentials := strings.SplitN(string(decoded), ":", 2)
+	if len(credentials) != 2 {
+		return "", "", false
+	}
+
+	return credentials[0], credentials[1], true
+}
+
 // hashPassword creates a SHA256 hash of the password
 func hashPassword(password string) string {
 	hash := sha256.Sum256([]byte(password))
@@ -920,34 +948,11 @@ func (s *Server) handleRequest(conn net.Conn, req *http.Request, peerHost string
 
 	// API endpoints (HTTP REST API with Basic Auth)
 	if strings.HasPrefix(path, "api/") {
-		// Extract Basic Auth credentials
-		authHeader := req.Header.Get("Authorization")
-		if authHeader == "" {
+		apiUsername, apiPassword, ok := extractBasicAuth(req)
+		if !ok {
 			s.sendUnauthorized(conn, "Authorization header required")
 			return
 		}
-
-		// Parse Basic Auth
-		const prefix = "Basic "
-		if !strings.HasPrefix(authHeader, prefix) {
-			s.sendUnauthorized(conn, "Invalid authorization header")
-			return
-		}
-
-		decoded, err := base64.StdEncoding.DecodeString(authHeader[len(prefix):])
-		if err != nil {
-			s.sendUnauthorized(conn, "Invalid authorization header")
-			return
-		}
-
-		credentials := strings.SplitN(string(decoded), ":", 2)
-		if len(credentials) != 2 {
-			s.sendUnauthorized(conn, "Invalid authorization header")
-			return
-		}
-
-		apiUsername := credentials[0]
-		apiPassword := credentials[1]
 
 		// Validate user
 		if !s.userAuth.ValidateUser(apiUsername, apiPassword) {
@@ -979,11 +984,15 @@ func (s *Server) handleRequest(conn net.Conn, req *http.Request, peerHost string
 		return
 	}
 
-	// Admin endpoints (require admin password, not user auth)
+	// Admin endpoints (require login as the reserved "superadmin" user, via Basic Auth)
 	if strings.HasPrefix(path, "ADMIN/") {
-		adminPwd := params["admin_password"]
-		if !s.validateAdminPassword(adminPwd) {
-			s.sendUnauthorized(conn, "Invalid admin password")
+		adminUsername, adminPassword, ok := extractBasicAuth(req)
+		if !ok {
+			s.sendUnauthorized(conn, "Authorization header required")
+			return
+		}
+		if !s.validateSuperAdmin(adminUsername, adminPassword) {
+			s.sendUnauthorized(conn, "Invalid credentials")
 			return
 		}
 
@@ -1004,6 +1013,8 @@ func (s *Server) handleRequest(conn net.Conn, req *http.Request, peerHost string
 			s.handleAdminAllClients(conn, params)
 		case "ADMIN/ALL_IPS":
 			s.handleAdminAllIPs(conn, params)
+		case "ADMIN/ALL_CROOKS":
+			s.handleAdminAllCrooks(conn, params)
 		default:
 			s.sendNotFound(conn)
 		}
@@ -1897,10 +1908,11 @@ func (s *Server) buildStatusPage(broker *Broker) string {
 
 // Admin handler methods
 
-func (s *Server) validateAdminPassword(password string) bool {
-	// TODO: Store admin password securely in config or environment variable
-	adminPasswordHash := hashPassword("admin123") // Change this in production!
-	return hashPassword(password) == adminPasswordHash
+// validateSuperAdmin checks that the given credentials belong to the reserved
+// "superadmin" user account, using the same UserAuth store as regular users
+// (i.e. /admin login). There is no separate admin password.
+func (s *Server) validateSuperAdmin(username, password string) bool {
+	return username == superadminUsername && s.userAuth.ValidateUser(username, password)
 }
 
 func (s *Server) handleAdminListUsers(conn net.Conn, params map[string]string) {
@@ -2171,6 +2183,36 @@ func (s *Server) handleAdminAllClients(conn net.Conn, params map[string]string) 
 	s.sendJSON(conn, map[string]interface{}{
 		"clients": allClients,
 		"total":   len(allClients),
+	})
+}
+
+// handleAdminAllCrooks aggregates the fail2ban "crooks" (suspicious/banned IPs)
+// tracked by every broker (crooks are tracked per-broker, so this merges them
+// for a global view on the superadmin panel).
+func (s *Server) handleAdminAllCrooks(conn net.Conn, params map[string]string) {
+	type CrookEntry struct {
+		*CrookInfo
+		Username string `json:"username"`
+	}
+
+	var allCrooks []CrookEntry
+
+	s.brokerManager.mu.RLock()
+	if s.brokerManager.defaultBroker != nil {
+		for _, crook := range s.brokerManager.defaultBroker.GetCrooks() {
+			allCrooks = append(allCrooks, CrookEntry{CrookInfo: crook, Username: "public"})
+		}
+	}
+	for username, broker := range s.brokerManager.brokers {
+		for _, crook := range broker.GetCrooks() {
+			allCrooks = append(allCrooks, CrookEntry{CrookInfo: crook, Username: username})
+		}
+	}
+	s.brokerManager.mu.RUnlock()
+
+	s.sendJSON(conn, map[string]interface{}{
+		"crooks": allCrooks,
+		"total":  len(allCrooks),
 	})
 }
 

@@ -224,6 +224,75 @@
             border-color: #56ab2f;
         }
 
+        .login-container {
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            min-height: 100vh;
+            padding: 20px;
+        }
+
+        .login-box {
+            background: rgba(255, 255, 255, 0.95);
+            padding: 40px;
+            border-radius: 15px;
+            box-shadow: 0 10px 40px rgba(0,0,0,0.2);
+            max-width: 400px;
+            width: 100%;
+            text-align: center;
+        }
+
+        .logo-container {
+            margin-bottom: 20px;
+        }
+
+        .logo-container img {
+            width: 120px;
+            height: auto;
+        }
+
+        .login-box h1 {
+            color: #56ab2f;
+            margin-bottom: 10px;
+            font-size: 2em;
+        }
+
+        .login-box p {
+            color: #666;
+            margin-bottom: 30px;
+        }
+
+        .btn-login {
+            width: 100%;
+            background: #56ab2f;
+            color: white;
+            border: none;
+            padding: 12px;
+            border-radius: 8px;
+            font-size: 1em;
+            cursor: pointer;
+            transition: background 0.3s;
+        }
+
+        .btn-login:hover {
+            background: #4a9629;
+        }
+
+        .logout-btn {
+            background: #e74c3c;
+            color: white;
+            border: none;
+            padding: 10px 20px;
+            border-radius: 8px;
+            cursor: pointer;
+            font-size: 0.95em;
+            margin-left: auto;
+        }
+
+        .logout-btn:hover {
+            background: #c0392b;
+        }
+
         .error-msg, .success-msg {
             padding: 15px;
             border-radius: 8px;
@@ -441,13 +510,37 @@
     </style>
 </head>
 <body>
-    <div class="container">
+    <!-- Login Screen -->
+    <div id="login-screen" class="login-container">
+        <div class="login-box">
+            <div class="logo-container">
+                <img src="{{LOGO_DATA_URI}}" alt="Moustique">
+            </div>
+            <h1>Moustique</h1>
+            <p>Super Admin Access</p>
+            <div id="login-error" class="error-msg"></div>
+            <form id="login-form" onsubmit="return handleLogin(event)">
+                <div class="form-group">
+                    <label for="login-username">Username</label>
+                    <input type="text" id="login-username" name="username" required autocomplete="username">
+                </div>
+                <div class="form-group">
+                    <label for="login-password">Password</label>
+                    <input type="password" id="login-password" name="password" required autocomplete="current-password">
+                </div>
+                <button type="submit" class="btn-login">Login</button>
+            </form>
+        </div>
+    </div>
+
+    <div id="dashboard" class="container" style="display: none;">
         <header>
             <img src="{{LOGO_DATA_URI}}" alt="Moustique">
             <div>
                 <h1>Moustique System Admin <span class="version-tag">v{{VERSION}}</span></h1>
                 <p class="subtitle">Multi-tenant Server Management</p>
             </div>
+            <button class="logout-btn" onclick="logout()">Logout</button>
         </header>
 
         <div class="stats-grid">
@@ -556,6 +649,12 @@
     <script>
         const API_BASE = window.location.origin;
         let usersData = [];
+        let username = '';
+        let password = '';
+
+        function authHeader() {
+            return 'Basic ' + btoa(username + ':' + password);
+        }
 
         // Sparkline history (12 points = 2 minutes at 10s intervals)
         const SPARKLINE_POINTS = 12;
@@ -600,6 +699,55 @@
 
         function decodeParam(str) {
             return rot13(atob(str));
+        }
+
+        async function handleLogin(event) {
+            event.preventDefault();
+            const user = document.getElementById('login-username').value.trim();
+            const pwd = document.getElementById('login-password').value;
+            const errorEl = document.getElementById('login-error');
+
+            try {
+                const response = await fetch(`${API_BASE}/ADMIN/LIST_USERS`, {
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/x-www-form-urlencoded',
+                        'Authorization': 'Basic ' + btoa(user + ':' + pwd)
+                    },
+                    body: ''
+                });
+
+                if (!response.ok) {
+                    throw new Error('Invalid credentials');
+                }
+
+                username = user;
+                password = pwd;
+                sessionStorage.setItem('moustique_superadmin_user', user);
+                sessionStorage.setItem('moustique_superadmin_pwd', pwd);
+                showDashboard();
+            } catch (error) {
+                errorEl.textContent = 'Invalid username or password';
+                errorEl.style.display = 'block';
+                setTimeout(() => errorEl.style.display = 'none', 5000);
+            }
+
+            return false;
+        }
+
+        function logout() {
+            username = '';
+            password = '';
+            sessionStorage.removeItem('moustique_superadmin_user');
+            sessionStorage.removeItem('moustique_superadmin_pwd');
+            document.getElementById('dashboard').style.display = 'none';
+            document.getElementById('login-screen').style.display = 'flex';
+        }
+
+        function showDashboard() {
+            document.getElementById('login-screen').style.display = 'none';
+            document.getElementById('dashboard').style.display = 'block';
+            loadUsers();
         }
 
         function showMessage(text, isError = false) {
@@ -651,13 +799,15 @@
             
             try {
                 const params = new URLSearchParams();
-                params.append('admin_password', encodeParam('admin123')); // TODO: Prompt for admin password
                 params.append('username', encodeParam(username));
                 params.append('password', encodeParam(password));
                 
                 const response = await fetch(`${API_BASE}/ADMIN/ADD_USER`, {
                     method: 'POST',
-                    headers: {'Content-Type': 'application/x-www-form-urlencoded'},
+                    headers: {
+                        'Content-Type': 'application/x-www-form-urlencoded',
+                        'Authorization': authHeader()
+                    },
                     body: params.toString()
                 });
 
@@ -705,13 +855,15 @@
 
             try {
                 const params = new URLSearchParams();
-                params.append('admin_password', encodeParam('admin123'));
                 params.append('username', encodeParam(username));
                 params.append('limit', encodeParam(limit.toString()));
 
                 const response = await fetch(`${API_BASE}/ADMIN/SET_RATE_LIMIT`, {
                     method: 'POST',
-                    headers: {'Content-Type': 'application/x-www-form-urlencoded'},
+                    headers: {
+                        'Content-Type': 'application/x-www-form-urlencoded',
+                        'Authorization': authHeader()
+                    },
                     body: params.toString()
                 });
 
@@ -746,12 +898,14 @@
 
             try {
                 const params = new URLSearchParams();
-                params.append('admin_password', encodeParam('admin123'));
                 params.append('username', encodeParam(username));
 
                 const response = await fetch(`${API_BASE}/ADMIN/DELETE_USER`, {
                     method: 'POST',
-                    headers: {'Content-Type': 'application/x-www-form-urlencoded'},
+                    headers: {
+                        'Content-Type': 'application/x-www-form-urlencoded',
+                        'Authorization': authHeader()
+                    },
                     body: params.toString()
                 });
 
@@ -783,13 +937,13 @@
             container.innerHTML = '<div class="loading">Loading users...</div>';
 
             try {
-                const params = new URLSearchParams();
-                params.append('admin_password', encodeParam('admin123'));
-                
                 const response = await fetch(`${API_BASE}/ADMIN/LIST_USERS`, {
                     method: 'POST',
-                    headers: {'Content-Type': 'application/x-www-form-urlencoded'},
-                    body: params.toString()
+                    headers: {
+                        'Content-Type': 'application/x-www-form-urlencoded',
+                        'Authorization': authHeader()
+                    },
+                    body: ''
                 });
 
                 if (!response.ok) {
@@ -924,13 +1078,13 @@
             container.innerHTML = '<div class="loading" style="color: #999;">Loading server log...</div>';
 
             try {
-                const params = new URLSearchParams();
-                params.append('admin_password', encodeParam('admin123'));
-
                 const response = await fetch(`${API_BASE}/ADMIN/SERVER_LOG`, {
                     method: 'POST',
-                    headers: {'Content-Type': 'application/x-www-form-urlencoded'},
-                    body: params.toString()
+                    headers: {
+                        'Content-Type': 'application/x-www-form-urlencoded',
+                        'Authorization': authHeader()
+                    },
+                    body: ''
                 });
 
                 if (!response.ok) {
@@ -975,13 +1129,13 @@
             container.innerHTML = '<div class="loading">Loading clients...</div>';
 
             try {
-                const params = new URLSearchParams();
-                params.append('admin_password', encodeParam('admin123'));
-
                 const response = await fetch(`${API_BASE}/ADMIN/ALL_CLIENTS`, {
                     method: 'POST',
-                    headers: {'Content-Type': 'application/x-www-form-urlencoded'},
-                    body: params.toString()
+                    headers: {
+                        'Content-Type': 'application/x-www-form-urlencoded',
+                        'Authorization': authHeader()
+                    },
+                    body: ''
                 });
 
                 if (!response.ok) {
@@ -1035,13 +1189,13 @@
             container.innerHTML = '<div class="loading">Loading IPs...</div>';
 
             try {
-                const params = new URLSearchParams();
-                params.append('admin_password', encodeParam('admin123'));
-
                 const response = await fetch(`${API_BASE}/ADMIN/ALL_IPS`, {
                     method: 'POST',
-                    headers: {'Content-Type': 'application/x-www-form-urlencoded'},
-                    body: params.toString()
+                    headers: {
+                        'Content-Type': 'application/x-www-form-urlencoded',
+                        'Authorization': authHeader()
+                    },
+                    body: ''
                 });
 
                 if (!response.ok) {
@@ -1095,13 +1249,13 @@
             container.innerHTML = '<div class="loading">Loading crooks...</div>';
 
             try {
-                const params = new URLSearchParams();
-                params.append('admin_password', encodeParam('admin123'));
-
-                const response = await fetch(`${API_BASE}/CROOKS`, {
+                const response = await fetch(`${API_BASE}/ADMIN/ALL_CROOKS`, {
                     method: 'POST',
-                    headers: {'Content-Type': 'application/x-www-form-urlencoded'},
-                    body: params.toString()
+                    headers: {
+                        'Content-Type': 'application/x-www-form-urlencoded',
+                        'Authorization': authHeader()
+                    },
+                    body: ''
                 });
 
                 if (!response.ok) {
@@ -1110,7 +1264,8 @@
 
                 const encoded = await response.text();
                 const decoded = decodeParam(encoded);
-                const crooks = JSON.parse(decoded);
+                const data = JSON.parse(decoded);
+                const crooks = data.crooks || [];
 
                 if (!crooks || crooks.length === 0) {
                     container.innerHTML = '<div class="loading">No crooks found - all good! 🎉</div>';
@@ -1125,6 +1280,9 @@
                         <div class="user-info">
                             <div class="user-name">${crook.IsBanned ? '⛔ ' : ''}${escapeHtml(crook.IP)}</div>
                             <div class="user-stats">
+                                <div class="user-stat-item">
+                                    <strong>User:</strong> ${escapeHtml(crook.username || '-')}
+                                </div>
                                 <div class="user-stat-item">
                                     <strong>Attempts:</strong> ${crook.Attempts}
                                 </div>
@@ -1149,10 +1307,20 @@
             }
         }
 
-        // Load users on page load
+        // Restore session (if any) or show the login screen on page load
         window.onload = function() {
-            loadUsers();
-            setInterval(loadUsers, 10000); // Refresh every 10 seconds
+            const savedUser = sessionStorage.getItem('moustique_superadmin_user');
+            const savedPwd = sessionStorage.getItem('moustique_superadmin_pwd');
+
+            if (savedUser && savedPwd) {
+                username = savedUser;
+                password = savedPwd;
+                showDashboard();
+            }
+
+            setInterval(() => {
+                if (username) loadUsers();
+            }, 10000); // Refresh every 10 seconds
         };
 
         // Client Detail Modal Functions
