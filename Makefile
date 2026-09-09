@@ -14,7 +14,7 @@ DIST_DIR := dist
 .PHONY: all clean server cli install help \
 	server-linux server-darwin server-windows \
 	cli-linux cli-darwin cli-windows cli-arm \
-	dist-all test
+	dist-all test deploy-rostock deploy-bmon02
 
 # Default target
 all: server cli
@@ -38,6 +38,10 @@ help:
 	@echo "  make cli-linux     - Build CLI for Linux (amd64, arm64, arm)"
 	@echo "  make cli-darwin    - Build CLI for macOS (amd64, arm64)"
 	@echo "  make cli-windows   - Build CLI for Windows (amd64)"
+	@echo ""
+	@echo "Remote deploy (systemd service 'moustique', /usr/local/Applications/moustique):"
+	@echo "  make deploy-rostock - Korskompilerar för ARM64 och driftsätter på rostock"
+	@echo "  make deploy-bmon02  - Korskompilerar för AMD64 och driftsätter på bmon02"
 
 # Build server for current platform
 server:
@@ -72,6 +76,31 @@ test:
 test-clients:
 	@echo "Running client integration tests..."
 	@./tests/test_all_clients.sh
+
+# ============================================================================
+# Remote deploy targets
+#
+# Both hosts run the server as systemd service "moustique", working directory
+# /usr/local/Applications/moustique, config at /etc/moustique/config.yaml.
+# ============================================================================
+
+## deploy-rostock: Korskompilerar för ARM64 och driftsätter på rostock via SSH
+deploy-rostock:
+	@echo "Building for rostock (linux/arm64)..."
+	CGO_ENABLED=1 CC=aarch64-linux-gnu-gcc GOOS=linux GOARCH=arm64 go build -ldflags '-X main.Version=$(VERSION) -X main.BuildTime=$(BUILD_TIME) -linkmode external -extldflags "-static"' -o moustique-arm64 .
+	scp moustique-arm64 mikael@rostock:/tmp/moustique
+	ssh mikael@rostock "sudo systemctl stop moustique && mv /tmp/moustique /usr/local/Applications/moustique/moustique && chmod +x /usr/local/Applications/moustique/moustique && sudo systemctl start moustique"
+	rm -f moustique-arm64
+	@echo "✓ Driftsatt på rostock"
+
+## deploy-bmon02: Bygger för AMD64 och driftsätter på bmon02 via SSH
+deploy-bmon02:
+	@echo "Building for bmon02 (linux/amd64)..."
+	CGO_ENABLED=1 GOOS=linux GOARCH=amd64 go build $(LDFLAGS) -o moustique-amd64 .
+	scp moustique-amd64 mikbre@bmon02:/tmp/moustique
+	ssh mikbre@bmon02 "sudo systemctl stop moustique && sudo cp /tmp/moustique /usr/local/Applications/moustique/moustique && sudo chown mikbre:mikbre /usr/local/Applications/moustique/moustique && sudo chmod +x /usr/local/Applications/moustique/moustique && rm -f /tmp/moustique && sudo systemctl start moustique"
+	rm -f moustique-amd64
+	@echo "✓ Driftsatt på bmon02"
 
 # ============================================================================
 # Cross-compilation targets
