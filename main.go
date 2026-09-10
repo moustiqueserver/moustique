@@ -20,7 +20,7 @@ const (
 	DefaultTimeout = 5 * time.Second
 )
 
-var version = "2.1.3"
+var version = "2.1.4"
 
 func main() {
 	configPath := flag.String("config", "config.yaml", "Path to config file")
@@ -187,11 +187,11 @@ func main() {
 	// Start landing page server if configured (port > 0)
 	if config.Server.LandingPort != nil && *config.Server.LandingPort > 0 {
 		landingCfg := &LandingServerConfig{
-			Port:               *config.Server.LandingPort,
-			Logger:             logger,
-			ErrorLogger:        errorLogger,
-			Fail2banJail:       config.Security.Fail2banJail,
-			SystemEventsBroker: nil, // Not available yet, initialized in server.Start()
+			Port:                  *config.Server.LandingPort,
+			Logger:                logger,
+			ErrorLogger:           errorLogger,
+			Fail2banJail:          config.Security.Fail2banJail,
+			GetSystemEventsBroker: server.GetSystemEventsBroker, // resolved lazily; nil until server.Start() finishes init
 		}
 		go func() {
 			if err := StartLandingServer(ctx, landingCfg); err != nil {

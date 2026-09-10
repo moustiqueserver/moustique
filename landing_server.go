@@ -28,11 +28,11 @@ type LandingCrook struct {
 
 // LandingServerConfig holds configuration for the landing server
 type LandingServerConfig struct {
-	Port               int
-	Logger             *log.Logger
-	ErrorLogger        *log.Logger
-	Fail2banJail       string
-	SystemEventsBroker *Broker
+	Port                  int
+	Logger                *log.Logger
+	ErrorLogger           *log.Logger
+	Fail2banJail          string
+	GetSystemEventsBroker func() *Broker // resolved lazily since the broker isn't ready when the landing server starts
 }
 
 var (
@@ -89,16 +89,18 @@ func recordLandingInvalidRequest(cfg *LandingServerConfig, ip string, path strin
 		}(cfg.Fail2banJail, ip)
 
 		// Publish system event if broker available
-		if cfg.SystemEventsBroker != nil {
-			cfg.SystemEventsBroker.PublishEvent("/system/event/ip/banned", formatJSON(map[string]interface{}{
-				"broker":    "landing",
-				"ip":        ip,
-				"reason":    "invalid_landing_request",
-				"path":      path,
-				"attempts":  crook.Attempts,
-				"banned_at": now.Format("2006-01-02 15:04:05"),
-				"timestamp": now.Unix(),
-			}))
+		if cfg.GetSystemEventsBroker != nil {
+			if broker := cfg.GetSystemEventsBroker(); broker != nil {
+				broker.PublishEvent("/system/event/ip/banned", formatJSON(map[string]interface{}{
+					"broker":    "landing",
+					"ip":        ip,
+					"reason":    "invalid_landing_request",
+					"path":      path,
+					"attempts":  crook.Attempts,
+					"banned_at": now.Format("2006-01-02 15:04:05"),
+					"timestamp": now.Unix(),
+				}))
+			}
 		}
 	}
 }

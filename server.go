@@ -458,27 +458,28 @@ func hashPassword(password string) string {
 
 // Server handles HTTP connections
 type Server struct {
-	port               int
-	timeout            time.Duration
-	logger             *log.Logger
-	accessLogger       *RotatingLogger
-	errorLogger        *RotatingLogger
-	brokerManager      *BrokerManager
-	userAuth           *UserAuth
-	security           *SecurityChecker
-	rateLimiter        *RateLimiter
-	ipStats            *IPStats
-	lightning          *LightningRuntime
-	lightningDB        *LightningDB
-	lightningCfg       *LightningConfig
-	systemEventsCfg    *SystemEventsConfig
-	systemEventsBroker *Broker
-	debug              bool
-	version            string
-	allowPublic        bool
-	maxRequestSize     int64
-	maxTopicLength     int
-	maxMessageSize     int64
+	port                 int
+	timeout              time.Duration
+	logger               *log.Logger
+	accessLogger         *RotatingLogger
+	errorLogger          *RotatingLogger
+	brokerManager        *BrokerManager
+	userAuth             *UserAuth
+	security             *SecurityChecker
+	rateLimiter          *RateLimiter
+	ipStats              *IPStats
+	lightning            *LightningRuntime
+	lightningDB          *LightningDB
+	lightningCfg         *LightningConfig
+	systemEventsCfg      *SystemEventsConfig
+	systemEventsBroker   *Broker
+	systemEventsBrokerMu sync.RWMutex // guards systemEventsBroker for cross-goroutine readers (e.g. landing server)
+	debug                bool
+	version              string
+	allowPublic          bool
+	maxRequestSize       int64
+	maxTopicLength       int
+	maxMessageSize       int64
 }
 
 // NewServer creates a new HTTP server
@@ -636,7 +637,9 @@ func (s *Server) initSystemEventsBroker() error {
 		return fmt.Errorf("failed to get system events broker: %w", err)
 	}
 
+	s.systemEventsBrokerMu.Lock()
 	s.systemEventsBroker = broker
+	s.systemEventsBrokerMu.Unlock()
 
 	// Set the system broker on IPStats so it can publish events
 	s.ipStats.SetSystemBroker(broker)
@@ -646,6 +649,16 @@ func (s *Server) initSystemEventsBroker() error {
 
 	s.logger.Printf("System events broker initialized for user: %s", s.systemEventsCfg.Username)
 	return nil
+}
+
+// GetSystemEventsBroker returns the system events broker in a thread-safe way.
+// It may return nil if system events are disabled or not yet initialized
+// (e.g. called from another goroutine, such as the landing server, before
+// Start() has finished running initSystemEventsBroker()).
+func (s *Server) GetSystemEventsBroker() *Broker {
+	s.systemEventsBrokerMu.RLock()
+	defer s.systemEventsBrokerMu.RUnlock()
+	return s.systemEventsBroker
 }
 
 // Start starts the HTTP server
