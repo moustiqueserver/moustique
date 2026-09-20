@@ -74,3 +74,59 @@ func TestClient_Delete_NonOKStatus(t *testing.T) {
 		t.Fatal("expected an error for a 500 response, got nil")
 	}
 }
+
+// TestClient_GetValsByRegex verifies the request shape (encoded pattern
+// param) and that a map response keyed by topic — each value shaped like
+// GetVal's response — decodes correctly.
+func TestClient_GetValsByRegex(t *testing.T) {
+	var gotPattern string
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := r.ParseForm(); err != nil {
+			t.Fatalf("server: parse form: %v", err)
+		}
+		gotPattern = Dec(r.FormValue("topic"))
+
+		raw := map[string]valResponse{
+			"/mushroom/problem/JOB_FOO/state": {
+				Topic: "/mushroom/problem/JOB_FOO/state", Message: "0", UpdatedTime: 1700000000,
+			},
+			"/mushroom/problem/JOB_BAR/state": {
+				Topic: "/mushroom/problem/JOB_BAR/state", Message: "1", UpdatedTime: 1700000500,
+			},
+		}
+		body, err := json.Marshal(raw)
+		if err != nil {
+			t.Fatalf("server: marshal response: %v", err)
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(Enc(string(body))))
+	}))
+	defer server.Close()
+
+	u, err := url.Parse(server.URL)
+	if err != nil {
+		t.Fatalf("parse server URL: %v", err)
+	}
+
+	c := New(u.Hostname(), u.Port(), "TestClient")
+
+	pattern := `^/mushroom/problem/[A-Z0-9_]+/state$`
+	results, err := c.GetValsByRegex(pattern)
+	if err != nil {
+		t.Fatalf("GetValsByRegex returned error: %v", err)
+	}
+	if gotPattern != pattern {
+		t.Errorf("server received pattern = %q, want %q", gotPattern, pattern)
+	}
+	if len(results) != 2 {
+		t.Fatalf("got %d results, want 2: %+v", len(results), results)
+	}
+	foo, ok := results["/mushroom/problem/JOB_FOO/state"]
+	if !ok {
+		t.Fatalf("missing JOB_FOO entry, got %+v", results)
+	}
+	if foo.Message != "0" || foo.UpdatedTime != 1700000000 {
+		t.Errorf("JOB_FOO entry = %+v, want message=0 updated_time=1700000000", foo)
+	}
+}

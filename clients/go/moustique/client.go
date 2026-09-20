@@ -223,6 +223,49 @@ func (c *Client) GetValString(topic string) (string, error) {
 	return result.Message, nil
 }
 
+// GetValsByRegex returns every stored topic whose key matches pattern (a Go
+// regexp, matched against the topic string server-side), keyed by topic.
+// Useful for enumerating a family of topics whose exact names aren't known
+// up front — e.g. every "/mushroom/problem/<ID>/state" across all IDs a
+// fleet has ever raised, regardless of which node/process raised each one.
+func (c *Client) GetValsByRegex(pattern string) (map[string]*ValResult, error) {
+	payload := c.addAuth(url.Values{
+		"topic":  {Enc(pattern)},
+		"client": {Enc(c.ClientName)},
+	})
+
+	resp, err := c.HTTPClient.PostForm(c.BaseURL+"/GETVALSBYREGEX", payload)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		return nil, fmt.Errorf("getvalsbyregex failed: %d %s", resp.StatusCode, string(body))
+	}
+
+	body, _ := io.ReadAll(resp.Body)
+	decoded := Dec(string(body))
+
+	var raw map[string]valResponse
+	if err := json.Unmarshal([]byte(decoded), &raw); err != nil {
+		return nil, fmt.Errorf("getvalsbyregex decode failed: %w", err)
+	}
+
+	results := make(map[string]*ValResult, len(raw))
+	for topic, v := range raw {
+		results[topic] = &ValResult{
+			Topic:               v.Topic,
+			Message:             v.Message,
+			From:                v.From,
+			UpdatedTime:         v.UpdatedTime,
+			UpdatedNiceDateTime: v.UpdatedNiceDateTime,
+		}
+	}
+	return results, nil
+}
+
 type deleteResponse struct {
 	Deleted int `json:"deleted"`
 }
