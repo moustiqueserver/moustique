@@ -223,6 +223,45 @@ func (c *Client) GetValString(topic string) (string, error) {
 	return result.Message, nil
 }
 
+type deleteResponse struct {
+	Deleted int `json:"deleted"`
+}
+
+// Delete removes topic from the broker's retained storage — both the exact
+// key and anything nested under "topic/", in one call. E.g. deleting
+// "/mushroom/problem/JOB_FOO" also removes "/mushroom/problem/JOB_FOO/state",
+// "/severity", "/title" etc. Returns how many stored entries were actually
+// removed (0 if topic didn't exist — not an error).
+func (c *Client) Delete(topic string) (int, error) {
+	payload := c.addAuth(url.Values{
+		"topic":  {Enc(topic)},
+		"client": {Enc(c.ClientName)},
+	})
+
+	resp, err := c.HTTPClient.PostForm(c.BaseURL+"/DELETE", payload)
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		return 0, fmt.Errorf("delete failed: %d %s", resp.StatusCode, string(body))
+	}
+
+	body, _ := io.ReadAll(resp.Body)
+	decoded := Dec(string(body))
+
+	var v deleteResponse
+	if err := json.Unmarshal([]byte(decoded), &v); err != nil {
+		return 0, fmt.Errorf("delete decode failed: %w", err)
+	}
+	if c.Verbose {
+		fmt.Printf("Deleted %d value(s) under %s\n", v.Deleted, topic)
+	}
+	return v.Deleted, nil
+}
+
 func (c *Client) Subscribe(topic string, callback func(topic, message, from string)) error {
 	c.mu.Lock()
 	c.callbacks[topic] = append(c.callbacks[topic], callback)

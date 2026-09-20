@@ -1,9 +1,9 @@
-package moustique
+package moustique_test
 
 import (
 	"time"
 
-	"moustique/clients/go/moustique"
+	"github.com/moustiqueserver/moustique/clients/go/moustique"
 )
 
 func Example() {
