@@ -14,7 +14,7 @@ DIST_DIR := dist
 .PHONY: all clean server cli install help \
 	server-linux server-darwin server-windows \
 	cli-linux cli-darwin cli-windows cli-arm \
-	dist-all test deploy-rostock deploy-bmon02
+	dist-all test deploy-rostock deploy-bmon02 deploy-bp01
 
 # Default target
 all: server cli
@@ -42,6 +42,7 @@ help:
 	@echo "Remote deploy (systemd service 'moustique', /usr/local/Applications/moustique):"
 	@echo "  make deploy-rostock - Korskompilerar för ARM64 och driftsätter på rostock"
 	@echo "  make deploy-bmon02  - Korskompilerar för AMD64 och driftsätter på bmon02"
+	@echo "  make deploy-bp01  - Korskompilerar för AMD64 och driftsätter på bokpiwik01"
 
 # Build server for current platform
 server:
@@ -101,6 +102,16 @@ deploy-bmon02:
 	ssh mikbre@bmon02 "sudo systemctl stop moustique && sudo cp /tmp/moustique /usr/local/Applications/moustique/moustique && sudo chown mikbre:mikbre /usr/local/Applications/moustique/moustique && sudo chmod +x /usr/local/Applications/moustique/moustique && rm -f /tmp/moustique && sudo systemctl start moustique"
 	rm -f moustique-amd64
 	@echo "✓ Driftsatt på bmon02"
+
+## deploy-bp01: Bygger för AMD64 och driftsätter på bp01 via SSH
+deploy-bp01:
+	@echo "Building for bp01 (linux/amd64)..."
+	CGO_ENABLED=1 GOOS=linux GOARCH=amd64 go build $(LDFLAGS) -o moustique-amd64 .
+	scp moustique-amd64 mikbre@bp01:/tmp/moustique
+	ssh mikbre@bp01 "sudo systemctl stop moustique && sudo cp /tmp/moustique /usr/local/Applications/moustique/moustique && sudo chown mikbre:mikbre /usr/local/Applications/moustique/moustique && sudo chmod +x /usr/local/Applications/moustique/moustique && rm -f /tmp/moustique && sudo systemctl start moustique"
+	rm -f moustique-amd64
+	@echo "✓ Driftsatt på bp01"
+
 
 # ============================================================================
 # Cross-compilation targets
