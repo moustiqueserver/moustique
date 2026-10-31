@@ -113,6 +113,11 @@ func main() {
 		allowPublic = *config.Server.AllowPublic
 	}
 
+	// Addresses RecordInvalidRequest/recordLandingInvalidRequest must never
+	// hand to fail2ban-client — see neverban.go's doc comment for why this
+	// can't just be fail2ban's own ignoreip.
+	neverBan := newNeverBanList(config.Security.NeverBanNetworks, config.Security.NeverBanIPsFile, config.Security.AuthWhitelistTTL)
+
 	// Initialize server with multi-tenant support
 	server, err := NewServer(
 		config.Server.Port,
@@ -132,6 +137,7 @@ func main() {
 		config.Logging.Directory,
 		&config.Lightning,
 		&config.SystemEvents,
+		neverBan,
 	)
 	if err != nil {
 		logger.Fatalf("Failed to create server: %v", err)
@@ -191,6 +197,7 @@ func main() {
 			Logger:                logger,
 			ErrorLogger:           errorLogger,
 			Fail2banJail:          config.Security.Fail2banJail,
+			NeverBan:              neverBan,
 			GetSystemEventsBroker: server.GetSystemEventsBroker, // resolved lazily; nil until server.Start() finishes init
 		}
 		go func() {

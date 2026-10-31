@@ -77,6 +77,7 @@ type Broker struct {
 	debug                       bool
 	fail2banJail                string
 	fail2banLevel               string
+	neverBan                    *neverBanList
 	messageQueue                map[string]map[string][]*Message
 	systemMessageQueue          map[string][]*Message
 	subscriptions               map[string][]string
@@ -109,7 +110,7 @@ type Broker struct {
 }
 
 // NewBroker creates a new message broker
-func NewBroker(logger *log.Logger, db *Database, debug bool, fail2banJail string, fail2banLevel string) *Broker {
+func NewBroker(logger *log.Logger, db *Database, debug bool, fail2banJail string, fail2banLevel string, neverBan *neverBanList) *Broker {
 	fmt.Printf("Creating new Broker instance\n")
 	return &Broker{
 		logger:              logger,
@@ -119,6 +120,7 @@ func NewBroker(logger *log.Logger, db *Database, debug bool, fail2banJail string
 		debug:               debug,
 		fail2banJail:        fail2banJail,
 		fail2banLevel:       fail2banLevel,
+		neverBan:            neverBan,
 		messageQueue:        make(map[string]map[string][]*Message),
 		systemMessageQueue:  make(map[string][]*Message),
 		subscriptions:       make(map[string][]string),
@@ -1009,6 +1011,9 @@ type crookEventInfo struct {
 // reason can be: invalid_endpoint, invalid_credentials, validation_error, oversized_request, rate_limit_exceeded
 func (b *Broker) RecordInvalidRequest(ip string, reason string) {
 	if ip == "" || ip == "UNKNOWN" {
+		return
+	}
+	if b.neverBan.contains(ip) {
 		return
 	}
 

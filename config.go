@@ -55,6 +55,38 @@ type SecurityConfig struct {
 	DefaultRateLimit   int      `yaml:"default_rate_limit"`   // requests per minute, 0 = unlimited
 	Fail2banJail       string   `yaml:"fail2ban_jail"`        // fail2ban jail name, empty = disabled
 	Fail2banLevel      string   `yaml:"fail2ban_level"`       // strict, normal, relaxed, minimal
+
+	// NeverBanNetworks/NeverBanIPsFile: addresses RecordInvalidRequest
+	// (broker.go) and recordLandingInvalidRequest (landing_server.go) must
+	// never hand to `fail2ban-client set <jail> banip`, no matter how many
+	// invalid requests they generate. This has to be enforced here, not via
+	// fail2ban's own ignoreip: "set banip" is fail2ban's manual/admin ban
+	// API, and it does not consult ignoreip at all (only the log-filter
+	// path and the startup ban-database restore do) — verified against
+	// fail2ban 0.11.2's actions.py. Defaults to the same whitelist already
+	// used for the fail2ban ignoreip config on the box this normally runs
+	// on (rostock's /etc/fail2ban/jail.d/zz-ignoreip.local) if left unset.
+	NeverBanNetworks []string `yaml:"never_ban_networks"`
+	// NeverBanIPsFile: optional newline-delimited file of additional single
+	// IPs to exempt, re-read fresh on every check since it's tiny — meant
+	// to point at SceneryGo's NODE_IP_TRACKER output (see
+	// services/nodeiptracker in the SceneryGo repo), which keeps the
+	// *current* external IP of each of our own other nodes, so "never ban
+	// our other nodes" stays correct as those IPs change rather than
+	// needing a static, manually-updated entry here.
+	NeverBanIPsFile string `yaml:"never_ban_ips_file"`
+
+	// AuthWhitelistTTL: how long an IP stays exempt from banning after its
+	// last successful authentication (ValidateUser succeeding for any
+	// endpoint — SUBSCRIBE, POST, PUTVAL, ... — in server.go's
+	// handleRequest), refreshed on every successful auth. Proving you know
+	// a real username/password is itself a strong "not an attacker" signal,
+	// so an actively-used, correctly-authenticated IP is exempted
+	// dynamically without needing to appear in NeverBanNetworks/
+	// NeverBanIPsFile at all. Defaults to 24h if left unset (zero). Set to
+	// a negative duration to disable this dynamic exemption entirely — the
+	// static NeverBanNetworks/NeverBanIPsFile sources still apply.
+	AuthWhitelistTTL time.Duration `yaml:"auth_whitelist_ttl"`
 }
 
 // LightningConfig represents Lightning Network configuration from YAML
@@ -132,6 +164,23 @@ func LoadConfig(path string) (*Config, error) {
 	if config.Security.Fail2banLevel == "" {
 		config.Security.Fail2banLevel = "normal"
 	}
+	if len(config.Security.NeverBanNetworks) == 0 {
+		// Mirrors /etc/fail2ban/jail.d/zz-ignoreip.local on rostock: same
+		// five entries (localhost, home LAN, external uplink, wireguard VPN,
+		// the fixed external address) — keep the two lists in sync by
+		// convention (they're separate processes, no shared code), see
+		// this field's doc comment in SecurityConfig.
+		config.Security.NeverBanNetworks = []string{
+			"127.0.0.1/8",
+			"192.168.1.0/24",
+			"195.67.22.0/24",
+			"10.7.0.0/24",
+			"178.174.128.24/32",
+		}
+	}
+	if config.Security.AuthWhitelistTTL == 0 {
+		config.Security.AuthWhitelistTTL = 24 * time.Hour
+	}
 
 	return &config, nil
 }
@@ -166,6 +215,20 @@ func GenerateDefaultConfig(path string) error {
 			DefaultRateLimit:   1000,            // 1000 requests per minute
 			Fail2banJail:       "moustique",
 			Fail2banLevel:      "normal", // strict, normal, relaxed, minimal
+			NeverBanNetworks: []string{
+				"127.0.0.1/8",
+				"192.168.1.0/24",
+				"195.67.22.0/24",
+				"10.7.0.0/24",
+				"178.174.128.24/32",
+			},
+			// NeverBanIPsFile: point this at SceneryGo's NODE_IP_TRACKER
+			// output file if you want our other nodes' changing external
+			// IPs exempted too, e.g. "/home/mikael/kod/Applications/SceneryGo/trusted-ips.txt"
+			NeverBanIPsFile: "",
+			// Any IP that successfully authenticates stays exempt from
+			// banning for 24h after its last successful auth.
+			AuthWhitelistTTL: 24 * time.Hour,
 		},
 		SystemEvents: SystemEventsConfig{
 			Enabled:  false,

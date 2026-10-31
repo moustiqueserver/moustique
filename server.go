@@ -33,10 +33,11 @@ type BrokerManager struct {
 	ctx                context.Context
 	fail2banJail       string
 	fail2banLevel      string
+	neverBan           *neverBanList
 }
 
 // NewBrokerManager creates a new broker manager
-func NewBrokerManager(logger *log.Logger, dataDir string, allowPublic bool, fail2banJail string, fail2banLevel string) *BrokerManager {
+func NewBrokerManager(logger *log.Logger, dataDir string, allowPublic bool, fail2banJail string, fail2banLevel string, neverBan *neverBanList) *BrokerManager {
 	bm := &BrokerManager{
 		brokers:       make(map[string]*Broker),
 		logger:        logger,
@@ -44,6 +45,7 @@ func NewBrokerManager(logger *log.Logger, dataDir string, allowPublic bool, fail
 		ctx:           nil, // Will be set when Start() is called
 		fail2banJail:  fail2banJail,
 		fail2banLevel: fail2banLevel,
+		neverBan:      neverBan,
 	}
 
 	// Note: Default broker creation is deferred until InitializeDefault() is called with context
@@ -79,7 +81,7 @@ func (bm *BrokerManager) InitializeDefault(ctx context.Context, allowPublic bool
 				}
 				userLogger := log.New(userLogFile, "[public] ", log.LstdFlags)
 
-				bm.defaultBroker = NewBroker(bm.logger, db, false, bm.fail2banJail, bm.fail2banLevel)
+				bm.defaultBroker = NewBroker(bm.logger, db, false, bm.fail2banJail, bm.fail2banLevel, bm.neverBan)
 				bm.defaultBroker.SetUserLogger(userLogger, userLogPath)
 				bm.defaultBroker.LogUser("Public broker initialized")
 
@@ -138,7 +140,7 @@ func (bm *BrokerManager) GetOrCreateBroker(username string) (*Broker, error) {
 	userLogger := log.New(userLogFile, fmt.Sprintf("[%s] ", username), log.LstdFlags)
 
 	// Create broker
-	broker := NewBroker(bm.logger, db, false, bm.fail2banJail, bm.fail2banLevel)
+	broker := NewBroker(bm.logger, db, false, bm.fail2banJail, bm.fail2banLevel, bm.neverBan)
 	broker.SetUserLogger(userLogger, userLogPath)
 
 	// Set system events broker so this broker can publish system-wide events
@@ -480,10 +482,11 @@ type Server struct {
 	maxRequestSize       int64
 	maxTopicLength       int
 	maxMessageSize       int64
+	neverBan             *neverBanList
 }
 
 // NewServer creates a new HTTP server
-func NewServer(port int, timeout time.Duration, logger *log.Logger, dataDir string, debug bool, Version string, allowPublic bool, allowedPeers []string, maxRequestSize int64, maxTopicLength int, maxMessageSize int64, defaultRateLimit int, fail2banJail string, fail2banLevel string, logDir string, lightningCfg *LightningConfig, systemEventsCfg *SystemEventsConfig) (*Server, error) {
+func NewServer(port int, timeout time.Duration, logger *log.Logger, dataDir string, debug bool, Version string, allowPublic bool, allowedPeers []string, maxRequestSize int64, maxTopicLength int, maxMessageSize int64, defaultRateLimit int, fail2banJail string, fail2banLevel string, logDir string, lightningCfg *LightningConfig, systemEventsCfg *SystemEventsConfig, neverBan *neverBanList) (*Server, error) {
 	// Create data directory
 	if err := os.MkdirAll(dataDir, 0755); err != nil {
 		return nil, fmt.Errorf("failed to create data directory: %w", err)
@@ -567,7 +570,7 @@ func NewServer(port int, timeout time.Duration, logger *log.Logger, dataDir stri
 		logger:             logger,
 		accessLogger:       accessLogger,
 		errorLogger:        errorLogger,
-		brokerManager:      NewBrokerManager(logger, dataDir, allowPublic, fail2banJail, fail2banLevel),
+		brokerManager:      NewBrokerManager(logger, dataDir, allowPublic, fail2banJail, fail2banLevel, neverBan),
 		userAuth:           userAuth,
 		security:           NewSecurityChecker(allowedPeers),
 		rateLimiter:        NewRateLimiter(defaultRateLimit, dataDir),
@@ -583,6 +586,7 @@ func NewServer(port int, timeout time.Duration, logger *log.Logger, dataDir stri
 		maxRequestSize:     maxRequestSize,
 		maxTopicLength:     maxTopicLength,
 		maxMessageSize:     maxMessageSize,
+		neverBan:           neverBan,
 	}, nil
 }
 
@@ -1070,6 +1074,14 @@ func (s *Server) handleRequest(conn net.Conn, req *http.Request, peerHost string
 			s.sendUnauthorized(conn, "Invalid credentials")
 			return
 		}
+
+		// Proven to hold real credentials — exempt from banning regardless
+		// of what happens later in this or any future request from this
+		// IP (see neverban.go's MarkAuthenticated doc comment). Marked
+		// before the rate-limit check on purpose: knowing the password is
+		// the trust signal, independent of whether this particular request
+		// happens to exceed the rate limit.
+		s.neverBan.MarkAuthenticated(peerHost)
 
 		// Check rate limit for authenticated users
 		if !s.rateLimiter.AllowRequest(username) {

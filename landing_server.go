@@ -32,6 +32,7 @@ type LandingServerConfig struct {
 	Logger                *log.Logger
 	ErrorLogger           *log.Logger
 	Fail2banJail          string
+	NeverBan              *neverBanList
 	GetSystemEventsBroker func() *Broker // resolved lazily since the broker isn't ready when the landing server starts
 }
 
@@ -43,6 +44,9 @@ var (
 // recordLandingInvalidRequest records an invalid request and bans if needed
 func recordLandingInvalidRequest(cfg *LandingServerConfig, ip string, path string) {
 	if ip == "" {
+		return
+	}
+	if cfg.NeverBan.contains(ip) {
 		return
 	}
 
