@@ -68,6 +68,7 @@ type Message struct {
 	From                string          `json:"from"`
 	UpdatedTime         int64           `json:"updated_time"`
 	UpdatedNiceDatetime string          `json:"updated_nicedatetime"`
+	Posters             map[string]bool `json:"posters"`
 	Subscribers         map[string]bool `json:"subscribers"`
 	IP                  string          `json:"ip"`
 }
