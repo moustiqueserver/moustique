@@ -211,7 +211,10 @@ func (h *MoustiqueMQTTHook) OnPublish(cl *mqtt.Client, pk packets.Packet) (packe
 		return pk, err
 	}
 
-	return pk, nil
+	// Moustique's broker pushes to MQTT subscribers itself (pushMessagesToClient).
+	// CodeSuccessIgnore keeps mochi acking the publish but stops it from also
+	// delivering to its own subscriber table, which caused duplicates.
+	return pk, packets.CodeSuccessIgnore
 }
 
 // pushMessagesToClient sends messages from channel to MQTT client
