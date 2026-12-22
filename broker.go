@@ -1369,10 +1369,14 @@ func (b *Broker) hasActiveMQTTLocked(client *Client) bool {
 // everyone else gets it queued for PICKUP (an MQTT client never polls, so
 // queueing for it would only grow without bound). Caller holds b.mu.
 func (b *Broker) deliverLocked(clientName, wildcardTopic string, msg *Message) {
+	alreadyDelivered := msg.Subscribers[clientName]
 	msg.Subscribers[clientName] = true
 
 	client := b.clients[clientName]
 	if b.hasActiveMQTTLocked(client) {
+		if alreadyDelivered {
+			return // overlapping filters (e.g. # and /a/b) must not push twice
+		}
 		select {
 		case b.mqttClients[client.MQTTClientID] <- msg:
 		default:

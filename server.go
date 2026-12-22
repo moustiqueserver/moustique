@@ -112,6 +112,10 @@ func (bm *BrokerManager) GetOrCreateBroker(username string) (*Broker, error) {
 		return nil, fmt.Errorf("broker manager context not initialized")
 	}
 
+	if username == "" || username == "." || username == ".." || strings.ContainsAny(username, `/\`) {
+		return nil, fmt.Errorf("invalid username %q", username)
+	}
+
 	// Create user data directory
 	userDataDir := filepath.Join(bm.dataDir, "users", username)
 	if err := os.MkdirAll(userDataDir, 0755); err != nil {

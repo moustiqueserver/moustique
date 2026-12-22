@@ -90,7 +90,6 @@ func (h *MoustiqueMQTTHook) ID() string {
 func (h *MoustiqueMQTTHook) Provides(b byte) bool {
 	return b == mqtt.OnConnectAuthenticate ||
 		b == mqtt.OnACLCheck ||
-		b == mqtt.OnConnect ||
 		b == mqtt.OnSessionEstablished ||
 		b == mqtt.OnDisconnect ||
 		b == mqtt.OnSubscribe ||
@@ -123,31 +122,6 @@ func (h *MoustiqueMQTTHook) OnACLCheck(cl *mqtt.Client, topic string, write bool
 	return true
 }
 
-// OnConnect is called when a client successfully connects
-func (h *MoustiqueMQTTHook) OnConnect(cl *mqtt.Client, pk packets.Packet) error {
-	username := string(pk.Connect.Username)
-	clientID := cl.ID
-
-	h.logger.Printf("MQTT client connected: %s (username: %s)", clientID, username)
-
-	// Get user's broker
-	// Authenticated already; create the user's broker if no HTTP request has yet.
-	broker, err := h.brokerManager.GetOrCreateBroker(username)
-	if err != nil || broker == nil {
-		h.logger.Printf("ERROR: No broker for user %s: %v", username, err)
-		return fmt.Errorf("no broker for user")
-	}
-
-	// Register MQTT client in broker (clientID is the unique channel key)
-	msgChan := broker.RegisterMQTTClient(clientID)
-	h.conns.Store(cl, msgChan)
-
-	// Start goroutine to push messages from channel to MQTT client
-	go h.pushMessagesToClient(cl, msgChan)
-
-	return nil
-}
-
 // OnDisconnect is called when a client disconnects
 func (h *MoustiqueMQTTHook) OnDisconnect(cl *mqtt.Client, err error, expire bool) {
 	username := string(cl.Properties.Username)
@@ -163,13 +137,25 @@ func (h *MoustiqueMQTTHook) OnDisconnect(cl *mqtt.Client, err error, expire bool
 	}
 }
 
-// OnSessionEstablished re-registers subscriptions that mochi carried over from
-// a persistent session; the client won't send SUBSCRIBE again in that case.
+// OnSessionEstablished runs after authentication (mochi calls OnConnect before
+// OnConnectAuthenticate, so nothing may be created or registered there). It
+// registers the push channel and restores subscriptions mochi carried over
+// from a persistent session, since the client won't SUBSCRIBE again then.
 func (h *MoustiqueMQTTHook) OnSessionEstablished(cl *mqtt.Client, pk packets.Packet) {
-	broker := h.brokerManager.GetBroker(string(cl.Properties.Username))
-	if broker == nil {
+	username := string(cl.Properties.Username)
+	h.logger.Printf("MQTT client connected: %s (username: %s)", cl.ID, username)
+
+	broker, err := h.brokerManager.GetOrCreateBroker(username)
+	if err != nil || broker == nil {
+		h.logger.Printf("ERROR: No broker for user %s: %v", username, err)
+		cl.Stop(packets.ErrServerUnavailable)
 		return
 	}
+
+	msgChan := broker.RegisterMQTTClient(cl.ID)
+	h.conns.Store(cl, msgChan)
+	go h.pushMessagesToClient(cl, msgChan)
+
 	for _, sub := range cl.State.Subscriptions.GetAll() {
 		if err := broker.SubscribeWithType(sub.Filter, cl.ID, cl.Net.Remote, "mqtt", cl.ID); err != nil {
 			h.logger.Printf("Failed to restore MQTT subscription %s for %s: %v", sub.Filter, cl.ID, err)
@@ -227,13 +213,13 @@ func (h *MoustiqueMQTTHook) OnPublish(cl *mqtt.Client, pk packets.Packet) (packe
 	broker := h.brokerManager.GetBroker(username)
 	if broker == nil {
 		h.logger.Printf("ERROR: No broker found for user %s", username)
-		return pk, fmt.Errorf("no broker for user")
+		return pk, packets.ErrRejectPacket // any other error lets mochi deliver it across tenants
 	}
 
 	// Publish to Moustique broker (use clientID as 'from' to identify which program sent it)
 	if err := broker.Publish(topic, message, clientID, cl.Net.Remote, pk.Created); err != nil {
 		h.logger.Printf("Failed to publish MQTT message: %v", err)
-		return pk, err
+		return pk, packets.ErrRejectPacket
 	}
 
 	// Moustique's broker pushes to MQTT subscribers itself (pushMessagesToClient).
