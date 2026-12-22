@@ -2,6 +2,20 @@
 
 This directory contains integration tests for all Moustique client implementations.
 
+## Server integration test
+
+`integration_test.py` builds the server from this repository, starts a private
+instance on local ports and runs a broad HTTP + MQTT matrix against it
+(delivery, wildcards, sessions, isolation, load, SIGNUP):
+
+```
+python3 tests/integration_test.py          # ~2.5 min
+python3 tests/integration_test.py --long   # + >5 min idle MQTT/kick test
+python3 tests/integration_test.py -k signup
+```
+
+It only talks to 127.0.0.1 and creates a venv with paho-mqtt/requests if needed.
+
 ## Overview
 
 Each client test validates both **HTTP (polling)** and **MQTT (push)** protocols:

@@ -43,3 +43,5 @@ build/
 
 clients/javascript/.npmrc
 **/.npmrc
+tests/.venv-itest/
+tests/.itest-work/
