@@ -322,35 +322,7 @@ func (b *Broker) Publish(topic, message, from, ip string, updatedTime int64) err
 		if clients, ok := b.subscriptions[wildcardTopic]; ok {
 
 			for _, clientName := range clients {
-				client := b.clients[clientName]
-
-				// Try to push to MQTT clients if they have an active channel
-				if client != nil && client.MQTTClientID != "" {
-					if msgChan, exists := b.mqttClients[client.MQTTClientID]; exists {
-						// Try non-blocking send to MQTT client
-						select {
-						case msgChan <- msg:
-							// Successfully pushed to MQTT client
-							if b.debug {
-								b.logger.Printf("Pushed message to MQTT client: %s (channel %s)", clientName, client.MQTTClientID)
-							}
-						default:
-							// Channel full or closed
-							if b.debug {
-								b.logger.Printf("MQTT push failed for %s (channel full or closed)", clientName)
-							}
-						}
-					}
-				}
-
-				// ALWAYS queue for HTTP pickup (so HTTP clients can coexist with MQTT)
-				if b.messageQueue[clientName] == nil {
-					b.messageQueue[clientName] = make(map[string][]*Message)
-				}
-
-				b.messageQueue[clientName][wildcardTopic] = append(
-					b.messageQueue[clientName][wildcardTopic], msg)
-				msg.Subscribers[clientName] = true
+				b.deliverLocked(clientName, wildcardTopic, msg)
 			}
 		}
 	}
@@ -427,12 +399,7 @@ func (b *Broker) PublishEvent(topic, message string) {
 	for _, wildcardTopic := range topics {
 		if clients, ok := b.subscriptions[wildcardTopic]; ok {
 			for _, clientName := range clients {
-				if b.messageQueue[clientName] == nil {
-					b.messageQueue[clientName] = make(map[string][]*Message)
-				}
-				b.messageQueue[clientName][wildcardTopic] = append(
-					b.messageQueue[clientName][wildcardTopic], msg)
-				msg.Subscribers[clientName] = true
+				b.deliverLocked(clientName, wildcardTopic, msg)
 			}
 		}
 	}
@@ -826,6 +793,9 @@ func (b *Broker) kickInactiveClients() {
 	// Phase 1: Collect and remove clients while holding lock
 	b.mu.Lock()
 	for clientName, client := range b.clients {
+		if b.hasActiveMQTTLocked(client) {
+			continue // connected MQTT clients never call PICKUP; mochi handles their liveness
+		}
 		if now-client.LatestPickup > int64(b.messageQueueTimeout.Seconds()) {
 			// Collect info for later event publishing
 			kickedClients = append(kickedClients, kickedClientInfo{
@@ -1386,6 +1356,37 @@ func replaceAt(slice []string, index int, value string) []string {
 	return result
 }
 
+// hasActiveMQTTLocked reports whether client has a live MQTT connection. Caller holds b.mu.
+func (b *Broker) hasActiveMQTTLocked(client *Client) bool {
+	if client == nil || client.MQTTClientID == "" {
+		return false
+	}
+	_, ok := b.mqttClients[client.MQTTClientID]
+	return ok
+}
+
+// deliverLocked hands msg to one subscriber. Connected MQTT clients get a push;
+// everyone else gets it queued for PICKUP (an MQTT client never polls, so
+// queueing for it would only grow without bound). Caller holds b.mu.
+func (b *Broker) deliverLocked(clientName, wildcardTopic string, msg *Message) {
+	msg.Subscribers[clientName] = true
+
+	client := b.clients[clientName]
+	if b.hasActiveMQTTLocked(client) {
+		select {
+		case b.mqttClients[client.MQTTClientID] <- msg:
+		default:
+			b.logger.Printf("MQTT push dropped for %s (channel full)", clientName)
+		}
+		return
+	}
+
+	if b.messageQueue[clientName] == nil {
+		b.messageQueue[clientName] = make(map[string][]*Message)
+	}
+	b.messageQueue[clientName][wildcardTopic] = append(b.messageQueue[clientName][wildcardTopic], msg)
+}
+
 // RegisterMQTTClient registers an MQTT client and returns its message channel
 func (b *Broker) RegisterMQTTClient(clientID string) chan *Message {
 	b.mu.Lock()
@@ -1395,6 +1396,11 @@ func (b *Broker) RegisterMQTTClient(clientID string) chan *Message {
 	msgChan := make(chan *Message, 100)
 	b.mqttClients[clientID] = msgChan
 
+	// A reconnecting client keeps its Moustique subscriptions; re-attach push delivery.
+	if client, exists := b.clients[clientID]; exists {
+		client.MQTTClientID = clientID
+	}
+
 	if b.debug {
 		b.logger.Printf("Registered MQTT client: %s", clientID)
 	}
@@ -1402,27 +1408,40 @@ func (b *Broker) RegisterMQTTClient(clientID string) chan *Message {
 	return msgChan
 }
 
-// UnregisterMQTTClient removes an MQTT client
-func (b *Broker) UnregisterMQTTClient(clientID, clientName string) {
+// UnregisterMQTTClient closes the channel owned by one MQTT connection. The
+// client registration is only removed if ch is still the current channel for
+// clientID: on a session takeover the new connection has already registered a
+// fresh channel, and the old connection's disconnect must not tear it down.
+func (b *Broker) UnregisterMQTTClient(clientID, clientName string, ch chan *Message) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
-	if msgChan, exists := b.mqttClients[clientID]; exists {
-		close(msgChan)
-		delete(b.mqttClients, clientID)
-
-		if b.debug {
-			b.logger.Printf("Unregistered MQTT client: %s", clientID)
-		}
+	if ch != nil {
+		close(ch)
 	}
-
-	// Clear MQTT client ID from Client object
-	if client, exists := b.clients[clientName]; exists {
-		if client.MQTTClientID == clientID {
-			client.MQTTClientID = ""
-			if b.debug {
-				b.logger.Printf("Cleared MQTT client ID from %s (will use queue/HTTP)", clientName)
-			}
-		}
+	if current, exists := b.mqttClients[clientID]; !exists || current != ch {
+		return
 	}
+	delete(b.mqttClients, clientID)
+
+	if client, exists := b.clients[clientName]; exists && client.MQTTClientID == clientID {
+		client.MQTTClientID = ""
+		// Give a disconnected MQTT client the normal grace period before it is kicked.
+		now := time.Now().Unix()
+		client.LatestPickup = now
+		client.LatestPickupNiceDatetime = formatNiceDateTime(now)
+	}
+}
+
+// UnsubscribeClient removes clientName's subscription to topic.
+func (b *Broker) UnsubscribeClient(topic, clientName string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	b.subscriptions[topic] = removeString(b.subscriptions[topic], clientName)
+	if len(b.subscriptions[topic]) == 0 {
+		delete(b.subscriptions, topic)
+	}
+	delete(b.messageQueue[clientName], topic)
+	b.LogUser("Client %s unsubscribed from topic: %s", clientName, topic)
 }
