@@ -88,6 +88,7 @@ type Broker struct {
 	subnetBannedIPs             map[string]map[string]int64 // /24 subnet -> ip -> banned_at timestamp
 	bannedSubnets               map[string]bool             // subnets already banned via fail2ban
 	topicExplosionCache         map[string][]string
+	explodeMu                   sync.Mutex // GetTopicDetail calls explodeTopic under RLock only
 	messageCount                int64
 	minuteMessageCount          int64
 	pickupCount                 int64
@@ -665,6 +666,8 @@ func (b *Broker) GetStats() map[string]interface{} {
 }
 
 func (b *Broker) explodeTopic(topic string) []string {
+	b.explodeMu.Lock()
+	defer b.explodeMu.Unlock()
 	if cached, exists := b.topicExplosionCache[topic]; exists {
 		return cached
 	}
