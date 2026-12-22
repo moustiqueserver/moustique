@@ -39,6 +39,7 @@ func (m *MQTTServer) Start(port int) error {
 		brokerManager: m.brokerManager,
 		userAuth:      m.userAuth,
 		logger:        m.logger,
+		server:        m.server,
 	}
 	if err := m.server.AddHook(hook, nil); err != nil {
 		return fmt.Errorf("failed to add moustique hook: %w", err)
@@ -79,6 +80,7 @@ type MoustiqueMQTTHook struct {
 	userAuth      *UserAuth
 	logger        *log.Logger
 	conns         sync.Map // *mqtt.Client -> chan *Message owned by that connection
+	server        *mqtt.Server
 }
 
 // ID returns the hook ID
@@ -108,12 +110,23 @@ func (h *MoustiqueMQTTHook) OnConnectAuthenticate(cl *mqtt.Client, pk packets.Pa
 	}
 
 	valid := h.userAuth.ValidateUser(username, password)
-	if valid {
-		h.logger.Printf("MQTT authentication successful for user: %s", username)
-	} else {
+	if !valid {
 		h.logger.Printf("MQTT authentication failed for user: %s", username)
+		return false
 	}
-	return valid
+
+	// mochi's session table is global, so a client ID held by another tenant
+	// would otherwise be taken over (subscriptions included). Client IDs are
+	// deliberately not namespaced since they double as Moustique client names.
+	if h.server != nil {
+		if existing, ok := h.server.Clients.Get(cl.ID); ok && string(existing.Properties.Username) != username {
+			h.logger.Printf("MQTT client ID %s already in use by another user; rejecting user %s", cl.ID, username)
+			return false
+		}
+	}
+
+	h.logger.Printf("MQTT authentication successful for user: %s", username)
+	return true
 }
 
 // OnACLCheck checks if user has access to topic
@@ -152,7 +165,7 @@ func (h *MoustiqueMQTTHook) OnSessionEstablished(cl *mqtt.Client, pk packets.Pac
 		return
 	}
 
-	msgChan := broker.RegisterMQTTClient(cl.ID)
+	msgChan := broker.RegisterMQTTClient(cl.ID, cl.Properties.Clean)
 	h.conns.Store(cl, msgChan)
 	go h.pushMessagesToClient(cl, msgChan)
 

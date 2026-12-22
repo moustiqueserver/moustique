@@ -20,7 +20,7 @@ const (
 	DefaultTimeout = 5 * time.Second
 )
 
-var version = "2.1.7"
+var version = "2.1.8"
 
 func main() {
 	configPath := flag.String("config", "config.yaml", "Path to config file")

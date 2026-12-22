@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"regexp"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -712,8 +713,16 @@ func (b *Broker) explodeTopic(topic string) []string {
 
 	// Lägg INTE till original topic här - den ska vara först!
 	// Perl pushar in i början, så vi måste prependa
-	result := []string{}
-	result = append(result, patterns...)
+	// A topic with repeated level values (e.g. /a/x/x) yields the same pattern
+	// more than once, which would deliver the message twice.
+	result := make([]string, 0, len(patterns))
+	seen := make(map[string]bool, len(patterns))
+	for _, p := range patterns {
+		if !seen[p] {
+			seen[p] = true
+			result = append(result, p)
+		}
+	}
 
 	b.topicExplosionCache[topic] = result
 	return result
@@ -1391,16 +1400,43 @@ func (b *Broker) deliverLocked(clientName, wildcardTopic string, msg *Message) {
 	b.messageQueue[clientName][wildcardTopic] = append(b.messageQueue[clientName][wildcardTopic], msg)
 }
 
-// RegisterMQTTClient registers an MQTT client and returns its message channel
-func (b *Broker) RegisterMQTTClient(clientID string) chan *Message {
+// RegisterMQTTClient registers an MQTT client and returns its message channel.
+// A clean session starts from scratch: subscriptions and messages queued while
+// a previous connection was away are dropped (the client re-subscribes itself).
+// A persistent session keeps its subscriptions and gets the queued messages.
+func (b *Broker) RegisterMQTTClient(clientID string, clean bool) chan *Message {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
-	// Create buffered channel for messages (100 message buffer)
-	msgChan := make(chan *Message, 100)
+	var pending []*Message
+	if clean {
+		for topic := range b.subscriptions {
+			b.subscriptions[topic] = removeString(b.subscriptions[topic], clientID)
+			if len(b.subscriptions[topic]) == 0 {
+				delete(b.subscriptions, topic)
+			}
+		}
+	} else {
+		// The same message can be queued under several overlapping filters.
+		seen := make(map[*Message]bool)
+		for _, msgs := range b.messageQueue[clientID] {
+			for _, m := range msgs {
+				if !seen[m] {
+					seen[m] = true
+					pending = append(pending, m)
+				}
+			}
+		}
+		sort.SliceStable(pending, func(i, j int) bool { return pending[i].UpdatedTime < pending[j].UpdatedTime })
+	}
+	delete(b.messageQueue, clientID)
+
+	msgChan := make(chan *Message, 100+len(pending))
+	for _, m := range pending {
+		msgChan <- m
+	}
 	b.mqttClients[clientID] = msgChan
 
-	// A reconnecting client keeps its Moustique subscriptions; re-attach push delivery.
 	if client, exists := b.clients[clientID]; exists {
 		client.MQTTClientID = clientID
 	}

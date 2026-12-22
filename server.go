@@ -345,6 +345,24 @@ func (ua *UserAuth) AddUser(username, password string) error {
 	return ua.Save()
 }
 
+// CreateUser adds a new user and fails if the username is taken, so a public
+// SIGNUP can never reset an existing user's password (AddUser would).
+func (ua *UserAuth) CreateUser(username, password string) error {
+	ua.mu.Lock()
+	if _, ok := ua.users[username]; ok {
+		ua.mu.Unlock()
+		return fmt.Errorf("username already taken")
+	}
+	ua.users[username] = &UserData{
+		Username:     username,
+		PasswordHash: hashPassword(password),
+		Credits:      0,
+	}
+	ua.mu.Unlock()
+
+	return ua.Save()
+}
+
 // ValidateUser checks if username/password is valid
 func (ua *UserAuth) ValidateUser(username, password string) bool {
 	ua.mu.RLock()
@@ -1453,9 +1471,9 @@ func (s *Server) handleSignup(conn net.Conn, params map[string]string) {
 		return
 	}
 
-	// Decode username and password
-	decodedUsername := decodeROT13Base64(username)
-	decodedPassword := decodeROT13Base64(password)
+	// decodeParams has already undone the ROT13+Base64 encoding.
+	decodedUsername := username
+	decodedPassword := password
 
 	// Validate username
 	if len(decodedUsername) < 3 || len(decodedUsername) > 32 {
@@ -1469,8 +1487,12 @@ func (s *Server) handleSignup(conn net.Conn, params map[string]string) {
 		return
 	}
 
-	// Add user
-	if err := s.AddUser(decodedUsername, decodedPassword); err != nil {
+	if strings.ContainsAny(decodedUsername, `/\`) || strings.Contains(decodedUsername, "..") {
+		s.sendError(conn, fmt.Errorf("username contains invalid characters"))
+		return
+	}
+
+	if err := s.userAuth.CreateUser(decodedUsername, decodedPassword); err != nil {
 		s.sendError(conn, fmt.Errorf("failed to create user: %v", err))
 		return
 	}
