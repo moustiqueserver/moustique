@@ -1398,6 +1398,39 @@ def test_takeover(ck):
 
 
 @test("mqtt-session")
+def test_half_open_redelivery(ck):
+    """Messages pushed into a dead connection must be redelivered when a persistent session resumes."""
+    t = T("sess", "halfopen")
+    cid = "halfopen-%s" % RID
+    p = mq("alice").connect()
+    old = mq("alice", cid=cid, clean=False).connect()
+    old.subscribe(t, 1)
+    q0 = mq("alice").connect()
+    q0.subscribe(t, 0)
+    p.publish(t, "live", qos=1)
+    old.wait_for(1)
+    q0.wait_for(1)
+    ck("QoS1 subscription receives messages at QoS1", [m[2] for m in old.get()] == [1], describe(old.get()))
+    ck("QoS0 subscription receives messages at QoS0", [m[2] for m in q0.get()] == [0], describe(q0.get()))
+    old.abandon()  # connection silently dead: socket open, nothing read or acknowledged
+    p.publish(t, "lost-mqtt", qos=1)
+    http_publish("alice", t, "lost-http")
+    time.sleep(0.5)
+    new = mq("alice", cid=cid, clean=False).connect()
+    new.wait_for(2, timeout=3)
+    ck("half-open connection: unacknowledged messages redelivered on persistent reconnect",
+       sorted(new.payloads()) == ["lost-http", "lost-mqtt"], describe(new.payloads()))
+    new.clear()
+    http_publish("alice", t, "after")
+    new.wait_for(1)
+    ck("half-open connection: live delivery continues exactly once", new.payloads() == ["after"],
+       describe(new.payloads()))
+    new.close()
+    q0.close()
+    p.close()
+
+
+@test("mqtt-session")
 def test_reconnect_loop(ck):
     """Rapid connect/subscribe/disconnect cycles with the same id must not leak duplicate deliveries."""
     t = T("sess", "loop")

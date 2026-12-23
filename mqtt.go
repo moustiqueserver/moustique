@@ -3,7 +3,9 @@ package main
 import (
 	"fmt"
 	"log"
+	"strings"
 	"sync"
+	"time"
 
 	mqtt "github.com/mochi-mqtt/server/v2"
 	"github.com/mochi-mqtt/server/v2/listeners"
@@ -247,25 +249,67 @@ func (h *MoustiqueMQTTHook) pushMessagesToClient(cl *mqtt.Client, msgChan chan *
 		// MQTT standard: send only the message payload as plaintext
 		// This makes it compatible with mosquitto and other MQTT clients
 		// Clients that need metadata can subscribe to the HTTP API instead
-		payload := []byte(msg.Message)
-
-		// Publish message to this specific client
-		topic := msg.Topic
-
-		// Create publish packet to send to client
 		pk := packets.Packet{
 			FixedHeader: packets.FixedHeader{
-				Type:   packets.Publish,
-				Qos:    0, // QoS 0 for now
-				Retain: false,
+				Type: packets.Publish,
+				Qos:  deliveryQos(cl, msg.Topic),
 			},
-			TopicName: topic,
-			Payload:   payload,
+			TopicName: msg.Topic,
+			Payload:   []byte(msg.Message),
+			Created:   time.Now().Unix(),
 		}
 
-		// Send packet to client
+		// QoS 1 messages stay in mochi's inflight store until PUBACK. A message
+		// written into a connection that died without the server noticing (e.g.
+		// a phone switching from WiFi to mobile data) is then resent when the
+		// client resumes its persistent session, instead of being lost.
+		if pk.FixedHeader.Qos > 0 {
+			id, err := cl.NextPacketID()
+			if err != nil {
+				h.logger.Printf("No packet ID for MQTT client %s, sending %s at QoS 0: %v", cl.ID, msg.Topic, err)
+				pk.FixedHeader.Qos = 0
+			} else {
+				pk.PacketID = uint16(id)
+				if cl.State.Inflight.Set(pk) {
+					cl.State.Inflight.DecreaseSendQuota()
+				}
+			}
+		}
+
 		if err := cl.WritePacket(pk); err != nil {
 			h.logger.Printf("Failed to push message to MQTT client %s: %v", cl.ID, err)
 		}
 	}
+}
+
+// deliveryQos is the highest QoS (capped at 1) among cl's subscriptions that
+// match topic. Moustique's own wildcards are a subset of MQTT's, so MQTT
+// matching finds the subscription(s) the message was delivered for.
+func deliveryQos(cl *mqtt.Client, topic string) byte {
+	var qos byte
+	for _, sub := range cl.State.Subscriptions.GetAll() {
+		if sub.Qos > qos && mqttFilterMatches(sub.Filter, topic) {
+			qos = sub.Qos
+		}
+	}
+	if qos > 1 {
+		qos = 1
+	}
+	return qos
+}
+
+func mqttFilterMatches(filter, topic string) bool {
+	if filter == topic || filter == "#" {
+		return true
+	}
+	f, t := strings.Split(filter, "/"), strings.Split(topic, "/")
+	for i, part := range f {
+		if part == "#" {
+			return true
+		}
+		if i >= len(t) || (part != "+" && part != t[i]) {
+			return false
+		}
+	}
+	return len(f) == len(t)
 }
