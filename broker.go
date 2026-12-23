@@ -109,6 +109,10 @@ type Broker struct {
 	mqttClients                 map[string]chan *Message // MQTT client ID -> message channel
 	systemEventsBroker          *Broker                  // Broker for publishing system-wide events
 	brokerUsername              string                   // Username/owner of this broker
+	// kicked: client name -> kick time. The client's next PICKUP gets a
+	// one-shot resubscribe so it re-registers instead of polling an empty
+	// queue until its own periodic resubscribe.
+	kicked map[string]int64
 }
 
 // NewBroker creates a new message broker
@@ -117,6 +121,12 @@ type Broker struct {
 // OS can delay that further); at 5 min they were kicked — losing their
 // subscriptions and queued messages — on nearly every idle poll.
 const defaultClientInactiveTimeout = 15 * time.Minute
+
+const resubscribeTopic = "/server/action/resubscribe"
+
+// kickedMemory bounds how long a kicked client is remembered; one that
+// returns later still recovers via its own periodic resubscribe.
+const kickedMemory = 24 * time.Hour
 
 func NewBroker(logger *log.Logger, db *Database, debug bool, fail2banJail string, fail2banLevel string, neverBan *neverBanList) *Broker {
 	fmt.Printf("Creating new Broker instance\n")
@@ -142,6 +152,7 @@ func NewBroker(logger *log.Logger, db *Database, debug bool, fail2banJail string
 		posterStatsTimeout:  1 * time.Hour,
 		startedTime:         time.Now().Unix(),
 		mqttClients:         make(map[string]chan *Message),
+		kicked:              make(map[string]int64),
 	}
 }
 
@@ -204,6 +215,7 @@ func (b *Broker) SubscribeWithType(topic, clientName, ip, clientType, mqttClient
 	now := time.Now().Unix()
 
 	if _, exists := b.clients[clientName]; !exists {
+		delete(b.kicked, clientName)
 		b.clients[clientName] = &Client{
 			Name:                     clientName,
 			FirstSeen:                now,
@@ -458,6 +470,22 @@ func (b *Broker) Pickup(clientName, ip string) (map[string][]*Message, error) {
 	} else {
 		if b.debug {
 			b.logger.Printf("Pickup request for unknown client: %s", clientName)
+		}
+		if _, wasKicked := b.kicked[clientName]; wasKicked {
+			delete(b.kicked, clientName)
+			if _, has := result[resubscribeTopic]; !has {
+				now := time.Now().Unix()
+				result[resubscribeTopic] = []*Message{{
+					From:                "SERVER",
+					Topic:               resubscribeTopic,
+					Message:             "kicked",
+					UpdatedTime:         now,
+					UpdatedNiceDatetime: formatNiceDateTime(now),
+					Subscribers:         make(map[string]bool),
+					IP:                  "127.0.0.1",
+				}}
+			}
+			b.LogUser("Sent one-shot resubscribe to previously kicked client %s", clientName)
 		}
 	}
 
@@ -850,6 +878,12 @@ func (b *Broker) kickInactiveClients() {
 
 			delete(b.messageQueue, clientName)
 			delete(b.clients, clientName)
+			b.kicked[clientName] = now
+		}
+	}
+	for name, at := range b.kicked {
+		if now-at > int64(kickedMemory.Seconds()) {
+			delete(b.kicked, name)
 		}
 	}
 	brokerUsername := b.brokerUsername
