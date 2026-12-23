@@ -112,6 +112,12 @@ type Broker struct {
 }
 
 // NewBroker creates a new message broker
+// defaultClientInactiveTimeout must comfortably exceed the poll interval of
+// sleeping phones (Sailfish/Android ntfy poll every 5 min when idle, and the
+// OS can delay that further); at 5 min they were kicked — losing their
+// subscriptions and queued messages — on nearly every idle poll.
+const defaultClientInactiveTimeout = 15 * time.Minute
+
 func NewBroker(logger *log.Logger, db *Database, debug bool, fail2banJail string, fail2banLevel string, neverBan *neverBanList) *Broker {
 	fmt.Printf("Creating new Broker instance\n")
 	return &Broker{
@@ -132,7 +138,7 @@ func NewBroker(logger *log.Logger, db *Database, debug bool, fail2banJail string
 		subnetBannedIPs:     make(map[string]map[string]int64),
 		bannedSubnets:       make(map[string]bool),
 		topicExplosionCache: make(map[string][]string),
-		messageQueueTimeout: 5 * time.Minute,
+		messageQueueTimeout: defaultClientInactiveTimeout,
 		posterStatsTimeout:  1 * time.Hour,
 		startedTime:         time.Now().Unix(),
 		mqttClients:         make(map[string]chan *Message),
@@ -789,6 +795,18 @@ func (b *Broker) StartMaintenance(ctx context.Context) {
 			}
 		}
 	}
+}
+
+// SetClientInactiveTimeout sets how long an HTTP client may go without a
+// PICKUP before kickInactiveClients drops it (and its subscriptions and
+// queue). d <= 0 leaves the current value.
+func (b *Broker) SetClientInactiveTimeout(d time.Duration) {
+	if d <= 0 {
+		return
+	}
+	b.mu.Lock()
+	b.messageQueueTimeout = d
+	b.mu.Unlock()
 }
 
 // kickedClientInfo holds info about a kicked client for deferred event publishing

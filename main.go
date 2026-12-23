@@ -20,7 +20,7 @@ const (
 	DefaultTimeout = 5 * time.Second
 )
 
-var version = "2.1.10"
+var version = "2.1.11"
 
 func main() {
 	configPath := flag.String("config", "config.yaml", "Path to config file")
@@ -142,6 +142,7 @@ func main() {
 	if err != nil {
 		logger.Fatalf("Failed to create server: %v", err)
 	}
+	server.brokerManager.SetClientInactiveTimeout(config.Server.ClientInactiveTimeout)
 
 	// Handle list users
 	if *listUsers {

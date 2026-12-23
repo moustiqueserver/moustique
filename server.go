@@ -34,6 +34,9 @@ type BrokerManager struct {
 	fail2banJail       string
 	fail2banLevel      string
 	neverBan           *neverBanList
+	// clientInactiveTimeout is how long an HTTP client may go without a
+	// PICKUP before it's kicked; 0 = the broker default.
+	clientInactiveTimeout time.Duration
 }
 
 // NewBrokerManager creates a new broker manager
@@ -82,6 +85,7 @@ func (bm *BrokerManager) InitializeDefault(ctx context.Context, allowPublic bool
 				userLogger := log.New(userLogFile, "[public] ", log.LstdFlags)
 
 				bm.defaultBroker = NewBroker(bm.logger, db, false, bm.fail2banJail, bm.fail2banLevel, bm.neverBan)
+				bm.defaultBroker.SetClientInactiveTimeout(bm.clientInactiveTimeout)
 				bm.defaultBroker.SetUserLogger(userLogger, userLogPath)
 				bm.defaultBroker.LogUser("Public broker initialized")
 
@@ -145,6 +149,7 @@ func (bm *BrokerManager) GetOrCreateBroker(username string) (*Broker, error) {
 
 	// Create broker
 	broker := NewBroker(bm.logger, db, false, bm.fail2banJail, bm.fail2banLevel, bm.neverBan)
+	broker.SetClientInactiveTimeout(bm.clientInactiveTimeout)
 	broker.SetUserLogger(userLogger, userLogPath)
 
 	// Set system events broker so this broker can publish system-wide events
@@ -186,6 +191,21 @@ func (bm *BrokerManager) GetBroker(username string) *Broker {
 // GetDefaultBroker returns the public/default broker
 func (bm *BrokerManager) GetDefaultBroker() *Broker {
 	return bm.defaultBroker
+}
+
+// SetClientInactiveTimeout sets how long HTTP clients may go without a
+// PICKUP before being kicked, for existing and future brokers. 0 keeps the
+// broker default.
+func (bm *BrokerManager) SetClientInactiveTimeout(d time.Duration) {
+	bm.mu.Lock()
+	defer bm.mu.Unlock()
+	bm.clientInactiveTimeout = d
+	for _, b := range bm.brokers {
+		b.SetClientInactiveTimeout(d)
+	}
+	if bm.defaultBroker != nil {
+		bm.defaultBroker.SetClientInactiveTimeout(d)
+	}
 }
 
 // SetSystemEventsBroker sets the broker used for publishing system events

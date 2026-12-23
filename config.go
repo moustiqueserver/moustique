@@ -33,6 +33,9 @@ type ServerConfig struct {
 	Timeout        time.Duration `yaml:"timeout"`
 	AllowPublic    *bool         `yaml:"allow_public"` // Pointer to detect if set
 	MaxRequestSize int64         `yaml:"max_request_size"` // in bytes, 0 = unlimited
+	// ClientInactiveTimeout: an HTTP client that hasn't done PICKUP for this
+	// long is kicked (subscriptions and queued messages dropped). 0 = 15m.
+	ClientInactiveTimeout time.Duration `yaml:"client_inactive_timeout"`
 }
 
 // DatabaseConfig represents database configuration
