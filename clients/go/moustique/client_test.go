@@ -1,11 +1,14 @@
 package moustique
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // TestClient_Delete verifies the request shape (path, encoded topic param)
@@ -128,5 +131,100 @@ func TestClient_GetValsByRegex(t *testing.T) {
 	}
 	if foo.Message != "0" || foo.UpdatedTime != 1700000000 {
 		t.Errorf("JOB_FOO entry = %+v, want message=0 updated_time=1700000000", foo)
+	}
+}
+
+// TestClient_PickupWait: the wait param reaches the server, a wait longer
+// than HTTPClient.Timeout doesn't time out, a server-requested resubscribe
+// runs in the background instead of blocking the call, and errors surface.
+func TestClient_PickupWait(t *testing.T) {
+	subscribeStarted := make(chan struct{}, 10)
+	releaseSubscribe := make(chan struct{})
+	var gotWait string
+	var pickups atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.ParseForm()
+		switch r.URL.Path {
+		case "/SUBSCRIBE":
+			subscribeStarted <- struct{}{}
+			<-releaseSubscribe
+		case "/PICKUP":
+			gotWait = Dec(r.FormValue("wait"))
+			if pickups.Add(1) == 1 {
+				time.Sleep(300 * time.Millisecond) // longer than the client's base timeout
+			}
+			body, _ := json.Marshal(map[string][]message{
+				"/t":                         {{Topic: "/t", Message: "hi", From: "x"}},
+				"/server/action/resubscribe": {{Topic: "/server/action/resubscribe"}},
+			})
+			w.Write([]byte(Enc(string(body))))
+		}
+	}))
+	defer server.Close()
+	defer close(releaseSubscribe)
+
+	u, _ := url.Parse(server.URL)
+	c := New(u.Hostname(), u.Port(), "TestClient")
+	c.HTTPClient.Timeout = 200 * time.Millisecond // also bounds the blocked resubscribe
+	c.mu.Lock()
+	var got []string
+	c.callbacks["/t"] = []func(topic, message, from string){func(_, m, _ string) { got = append(got, m) }}
+	c.mu.Unlock()
+
+	n, err := c.PickupWait(context.Background(), time.Second)
+	if err != nil {
+		t.Fatalf("PickupWait: %v", err)
+	}
+	if n != 1 || len(got) != 1 || got[0] != "hi" {
+		t.Errorf("n=%d got=%v, want one message delivered", n, got)
+	}
+	if gotWait != "1" {
+		t.Errorf("server got wait=%q, want 1", gotWait)
+	}
+	select {
+	case <-subscribeStarted: // resubscribe is running, PickupWait already returned
+	case <-time.After(time.Second):
+		t.Fatal("resubscribe was not started")
+	}
+	// A second resubscribe request while one is running must not start another.
+	c.PickupWait(context.Background(), time.Second)
+	select {
+	case <-subscribeStarted:
+		t.Error("a second resubscribe started while the first was still running")
+	case <-time.After(50 * time.Millisecond):
+	}
+}
+
+func TestClient_PickupWait_Errors(t *testing.T) {
+	for name, h := range map[string]http.HandlerFunc{
+		"status": func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusServiceUnavailable) },
+		"body":   func(w http.ResponseWriter, r *http.Request) { w.Write([]byte(Enc("not json"))) },
+		"empty":  func(w http.ResponseWriter, r *http.Request) {},
+	} {
+		server := httptest.NewServer(h)
+		u, _ := url.Parse(server.URL)
+		c := New(u.Hostname(), u.Port(), "TestClient")
+		if _, err := c.PickupWait(context.Background(), time.Second); err == nil {
+			t.Errorf("%s: expected an error", name)
+		}
+		server.Close()
+	}
+}
+
+func TestClient_Stats(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/STATS" {
+			t.Errorf("path = %s, want /STATS", r.URL.Path)
+		}
+		w.Write([]byte(Enc(`{"long_poll":{"write_errors":2}}`)))
+	}))
+	defer server.Close()
+	u, _ := url.Parse(server.URL)
+	stats, err := New(u.Hostname(), u.Port(), "TestClient").Stats()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if lp, _ := stats["long_poll"].(map[string]interface{}); lp["write_errors"] != 2.0 {
+		t.Errorf("stats = %v", stats)
 	}
 }

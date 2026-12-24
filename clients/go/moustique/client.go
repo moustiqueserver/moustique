@@ -2,13 +2,16 @@ package moustique
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	mqtt "github.com/eclipse/paho.mqtt.golang"
@@ -36,6 +39,8 @@ type Client struct {
 	MQTTPort      int
 	mqttClient    mqtt.Client
 	mqttConnected bool
+
+	resubscribing atomic.Bool // PickupWait's background resubscribe is running
 }
 
 type message struct {
@@ -392,6 +397,84 @@ func (c *Client) Pickup() error {
 	return nil
 }
 
+// PickupWait is a long-poll Pickup: the server answers as soon as something
+// is queued for this client, or with nothing after wait. Servers without
+// long-poll (or with it switched off) ignore wait and answer at once, so the
+// caller must not loop without its own minimum interval. Unlike Pickup it
+// reports HTTP and decode errors, returns the number of messages delivered,
+// and runs a server-requested resubscribe in the background (at most one at a
+// time) so the call never takes much longer than wait. ctx cancels the wait.
+func (c *Client) PickupWait(ctx context.Context, wait time.Duration) (int, error) {
+	secs := int(wait / time.Second)
+	if secs < 0 {
+		secs = 0
+	}
+	payload := c.addAuth(url.Values{
+		"client": {Enc(c.ClientName)},
+		"wait":   {Enc(strconv.Itoa(secs))},
+	})
+
+	timeout := 10 * time.Second
+	if c.HTTPClient != nil && c.HTTPClient.Timeout > 0 {
+		timeout = c.HTTPClient.Timeout
+	}
+	hc := &http.Client{Timeout: time.Duration(secs)*time.Second + timeout}
+	if c.HTTPClient != nil {
+		hc.Transport = c.HTTPClient.Transport
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.BaseURL+"/PICKUP", strings.NewReader(payload.Encode()))
+	if err != nil {
+		return 0, err
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	resp, err := hc.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return 0, fmt.Errorf("pickup read failed: %w", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return 0, fmt.Errorf("pickup failed: %d %s", resp.StatusCode, string(body))
+	}
+	decrypted := Dec(string(body))
+	if decrypted == "" {
+		return 0, fmt.Errorf("pickup: empty or undecodable response")
+	}
+	var data map[string][]message
+	if err := json.Unmarshal([]byte(decrypted), &data); err != nil {
+		return 0, fmt.Errorf("pickup decode failed: %w", err)
+	}
+
+	if _, ok := data["/server/action/resubscribe"]; ok && c.resubscribing.CompareAndSwap(false, true) {
+		fmt.Println("⚠️  Server asked for resubscribe - re-subscribing to all topics in the background...")
+		go func() {
+			defer c.resubscribing.Store(false)
+			c.Resubscribe()
+		}()
+	}
+
+	n := 0
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for topic, msgs := range data {
+		if topic == "/server/action/resubscribe" {
+			continue
+		}
+		for _, msg := range msgs {
+			n++
+			for _, cb := range c.callbacks[topic] {
+				cb(msg.Topic, msg.Message, msg.From)
+			}
+		}
+	}
+	return n, nil
+}
+
 func (c *Client) Resubscribe() {
 	c.mu.Lock()
 	topics := make([]string, 0, len(c.callbacks))
@@ -431,6 +514,24 @@ func (c *Client) Resubscribe() {
 			}
 		}
 	}
+}
+
+// Stats returns the broker's STATS (request counters, long_poll, ...).
+func (c *Client) Stats() (map[string]interface{}, error) {
+	resp, err := c.HTTPClient.PostForm(c.BaseURL+"/STATS", c.addAuth(url.Values{}))
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("stats failed: %d %s", resp.StatusCode, string(body))
+	}
+	var stats map[string]interface{}
+	if err := json.Unmarshal([]byte(Dec(string(body))), &stats); err != nil {
+		return nil, fmt.Errorf("stats decode failed: %w", err)
+	}
+	return stats, nil
 }
 
 func (c *Client) GetClientName() string {
