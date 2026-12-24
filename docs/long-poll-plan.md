@@ -227,9 +227,18 @@ mätning av dagens läge att jämföra med.
   - Ökade skrivfel på servern raisar `LONG_POLL_WRITE_ERRORS`.
   - Uteblivna rapporter från Jollan i över 1 h raisar en Warning, inget Problem,
     eftersom telefonen kan vara avstängd.
-  - Ett Problem rensas automatiskt efter 24 h utan nya fel. Detaljerna sparas i
-    loggen. Diskutera om automatisk rensning är rätt, eller om ett Problem ska stå
-    kvar tills det kvitteras.
+  - Beslut (Mikael 2026-12-24): ett Problem står kvar tills det kvitteras, ingen
+    automatisk rensning. En förlust är en händelse i det förflutna, så själva
+    kvitteringen avslutar Problemet.
+    - En kvittering i HOUSE_DASHBOARD döljer bara ett öppet Problem
+      (`services/problems`, `acked`). Därför prenumererar tjänsten på
+      `/mushroom/problem/<ID>/ack` och anropar `Reporter.Clear(id)` när värdet
+      är `1`.
+    - Nya förluster efter kvitteringen raisar ett nytt, okvitterat Problem och
+      göms inte under den gamla kvitteringen.
+    - Förluster medan Problemet är öppet och okvitterat uppdaterar detaljerna
+      (antal och senaste tidpunkt) via ny `Raise` med samma ID.
+    - En snooze (unix-tid på ack-topicet) avslutar inte Problemet.
 - **Batteri på Jollan:** en long-poll-väg i moustique-mon håller telefonen vaken mer.
   Kör den bara under piloten (några dagar) och stäng sedan av den. Själva ntfyd
   påverkas inte av övervakningen.
