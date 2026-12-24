@@ -9,6 +9,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -484,5 +485,178 @@ func TestHandlePickup_WaitParameter(t *testing.T) {
 	}
 	if st, d := run(time.Second, "3600"); st != "200 OK" || d < time.Second || d > 2*time.Second {
 		t.Errorf("wait above the cap: %s after %v, want 200 after ~1s", st, d)
+	}
+}
+
+// A wake-up and a known hang-up can be ready at the same time (select picks
+// at random), or the hang-up can arrive while the call waits for b.mu. Either
+// way the queue must be left for the next PICKUP.
+func TestPickupWait_AbortRacingWakeLeavesQueue(t *testing.T) {
+	for _, tc := range []string{"ctx", "done"} {
+		t.Run(tc, func(t *testing.T) {
+			for i := 0; i < 50; i++ {
+				b := newTestBroker()
+				b.Subscribe("/t", "c", "1.2.3.4")
+				ctx, cancel := context.WithCancel(context.Background())
+				done := make(chan struct{})
+				res := startPickupWait(b, ctx, done, "c", 5*time.Second)
+				waitForWaiter(t, b, "c")
+
+				b.mu.Lock()
+				b.deliverLocked("c", "/t", &Message{Topic: "/t", Message: "m", Subscribers: map[string]bool{}})
+				if tc == "ctx" {
+					cancel()
+				} else {
+					close(done)
+				}
+				b.mu.Unlock()
+
+				if r := <-res; len(r.msgs) != 0 {
+					t.Fatalf("iteration %d: aborted call took %v", i, r.msgs)
+				}
+				got, _ := b.Pickup("c", "1.2.3.4")
+				if len(got["/t"]) != 1 {
+					t.Fatalf("iteration %d: next PICKUP got %v, want the message once", i, got)
+				}
+				b.mu.RLock()
+				if len(b.waiters) != 0 || b.lpActive != 0 {
+					t.Errorf("iteration %d: waiters=%d active=%d", i, len(b.waiters), b.lpActive)
+				}
+				b.mu.RUnlock()
+				cancel()
+			}
+		})
+	}
+}
+
+func TestPickupWait_AlreadyAbortedTakesNothing(t *testing.T) {
+	b := newTestBroker()
+	b.Subscribe("/t", "c", "1.2.3.4")
+	b.PublishEvent("/t", "queued")
+	b.PublishSystemMessage("/server/action/resubscribe", "resubscribe")
+	done := make(chan struct{})
+	close(done)
+
+	r, _ := b.PickupWait(context.Background(), done, "c", "1.2.3.4", time.Second)
+	if len(r) != 0 {
+		t.Fatalf("aborted call took %v", r)
+	}
+	got, _ := b.Pickup("c", "1.2.3.4")
+	if len(got["/t"]) != 1 || len(got["/server/action/resubscribe"]) != 1 {
+		t.Fatalf("next PICKUP got %v, want queued and system message", got)
+	}
+}
+
+func TestPickupWait_AbortedKickedClientKeepsOneShotResubscribe(t *testing.T) {
+	b := newTestBroker()
+	b.kicked["gone"] = time.Now().Unix()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if r, _ := b.PickupWait(ctx, nil, "gone", "1.2.3.4", time.Second); len(r) != 0 {
+		t.Fatalf("aborted call took %v", r)
+	}
+	got, _ := b.Pickup("gone", "1.2.3.4")
+	if len(got[resubscribeTopic]) != 1 {
+		t.Fatalf("one-shot resubscribe consumed by aborted call: %v", got)
+	}
+}
+
+// failWriteConn reads like a quiet client (blocks until the deadline) but
+// every write fails.
+type failWriteConn struct{ net.Conn }
+
+func (failWriteConn) Write([]byte) (int, error) { return 0, fmt.Errorf("broken pipe") }
+
+func TestHandlePickup_LongPollWriteErrorCounted(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		queued bool
+		lost   int64
+	}{
+		{"direct delivery", true, 1},
+		{"after wait", false, 1},
+		{"empty answer", false, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &Server{logger: log.New(io.Discard, "", 0), longPollMaxWait: 2 * time.Second}
+			b := newTestBroker()
+			b.Subscribe("/t", "c", "1.2.3.4")
+			if tc.queued {
+				b.PublishEvent("/t", "m")
+			}
+			srv, cli := net.Pipe()
+			defer cli.Close()
+			defer srv.Close()
+
+			finished := make(chan struct{})
+			go func() {
+				s.handlePickup(failWriteConn{srv}, map[string]string{"client": "c", "wait": "1"}, "1.2.3.4", b)
+				close(finished)
+			}()
+			if !tc.queued && tc.lost > 0 {
+				waitForWaiter(t, b, "c")
+				b.PublishEvent("/t", "m")
+			}
+			<-finished
+
+			b.mu.RLock()
+			defer b.mu.RUnlock()
+			wantErrs := int64(0)
+			if tc.lost > 0 {
+				wantErrs = 1
+			}
+			if b.lp.writeErrors != wantErrs || b.lp.lostMessages != tc.lost {
+				t.Errorf("write_errors=%d lost_messages=%d, want %d and %d", b.lp.writeErrors, b.lp.lostMessages, wantErrs, tc.lost)
+			}
+		})
+	}
+}
+
+// serveTime is updated at the end of handleRequest and read by STATS; both
+// must hold b.mu (run with -race).
+func TestHandleRequest_ServeTimeConcurrentWithStats(t *testing.T) {
+	logger := log.New(io.Discard, "", 0)
+	b := newTestBroker()
+	b.Subscribe("/t", "c", "1.2.3.4")
+	s := &Server{
+		logger:         logger,
+		allowPublic:    true,
+		maxRequestSize: 1 << 20,
+		ipStats:        NewIPStats(logger, nil),
+		brokerManager:  &BrokerManager{defaultBroker: b, brokers: map[string]*Broker{}},
+	}
+
+	do := func(path string) {
+		srv, cli := net.Pipe()
+		defer cli.Close()
+		go io.Copy(io.Discard, cli)
+		body := "client=" + encodeROT13Base64("c")
+		req, _ := http.NewRequest("POST", "http://x/"+path, strings.NewReader(body))
+		s.handleRequest(srv, req, "1.2.3.4")
+		srv.Close()
+	}
+
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 20; j++ {
+				do("PICKUP")
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 20; j++ {
+				do("STATS")
+			}
+		}()
+	}
+	wg.Wait()
+
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	if b.requestCount != 320 || b.serveTime <= 0 {
+		t.Fatalf("requestCount=%d serveTime=%v", b.requestCount, b.serveTime)
 	}
 }

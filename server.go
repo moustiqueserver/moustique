@@ -1239,7 +1239,9 @@ func (s *Server) handleRequest(conn net.Conn, req *http.Request, peerHost string
 
 	// Track serve time for broker stats
 	elapsed := float64((time.Since(start) - waited).Nanoseconds()) / 1e6
+	broker.mu.Lock()
 	broker.serveTime += elapsed
+	broker.mu.Unlock()
 }
 
 // Handler methods
@@ -1303,7 +1305,7 @@ func (s *Server) handleLongPollPickup(conn net.Conn, waitParam, client, peerHost
 		ctx = context.Background()
 	}
 	messages, waited := broker.PickupWait(ctx, done, client, peerHost, wait)
-	if err := s.writeJSON(conn, messages); err != nil && waited > 0 {
+	if err := s.writeJSON(conn, messages); err != nil {
 		if n := countMessages(messages); n > 0 {
 			broker.RecordLongPollWriteError(client, n)
 		}

@@ -113,6 +113,12 @@ func (b *Broker) PickupWait(ctx context.Context, done <-chan struct{}, clientNam
 	b.mu.Lock()
 	b.countPickupLocked()
 	b.supersedeWaiterLocked(clientName)
+	// A caller already known to be gone must not consume anything.
+	if abortedNow(ctx, done) {
+		b.lp.aborted++
+		b.mu.Unlock()
+		return map[string][]*Message{}, 0
+	}
 	client, known := b.clients[clientName]
 	// Unknown clients take the normal path so a kicked one still gets its
 	// one-shot resubscribe instead of waiting on a queue that doesn't exist.
@@ -157,7 +163,9 @@ func (b *Broker) PickupWait(ctx context.Context, done <-chan struct{}, clientNam
 		return map[string][]*Message{}, waited // superseded: the successor delivers
 	}
 	delete(b.waiters, clientName)
-	if aborted {
+	// select picks at random among ready cases, and the client may hang up
+	// while this call waited for b.mu: re-check just before taking.
+	if aborted || abortedNow(ctx, done) {
 		b.lp.aborted++
 		return map[string][]*Message{}, waited
 	}
@@ -170,8 +178,20 @@ func (b *Broker) PickupWait(ctx context.Context, done <-chan struct{}, clientNam
 	return r, waited
 }
 
-// RecordLongPollWriteError counts an answer after a wait that could not be
-// written; its messages are gone (there is no redelivery yet).
+// abortedNow reports, without blocking, whether ctx or done has ended the call.
+func abortedNow(ctx context.Context, done <-chan struct{}) bool {
+	select {
+	case <-ctx.Done():
+		return true
+	case <-done:
+		return true
+	default:
+		return false
+	}
+}
+
+// RecordLongPollWriteError counts a long-poll answer with messages that could
+// not be written; its messages are gone (there is no redelivery yet).
 func (b *Broker) RecordLongPollWriteError(clientName string, lost int) {
 	b.mu.Lock()
 	b.lp.writeErrors++
