@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -454,25 +455,82 @@ func (c *Client) PickupWait(ctx context.Context, wait time.Duration) (int, error
 		fmt.Println("⚠️  Server asked for resubscribe - re-subscribing to all topics in the background...")
 		go func() {
 			defer c.resubscribing.Store(false)
-			c.Resubscribe()
+			if err := c.renewSubscriptions(); err != nil {
+				fmt.Printf("Resubscribe failed: %v\n", err)
+			}
 		}()
 	}
 
-	n := 0
+	// Callbacks run without c.mu so they may call Subscribe etc.
+	type delivery struct {
+		cbs []func(topic, message, from string)
+		msg message
+	}
+	var deliveries []delivery
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	for topic, msgs := range data {
 		if topic == "/server/action/resubscribe" {
 			continue
 		}
+		cbs := append([]func(string, string, string){}, c.callbacks[topic]...)
 		for _, msg := range msgs {
-			n++
-			for _, cb := range c.callbacks[topic] {
-				cb(msg.Topic, msg.Message, msg.From)
-			}
+			deliveries = append(deliveries, delivery{cbs, msg})
 		}
 	}
-	return n, nil
+	c.mu.Unlock()
+	for _, d := range deliveries {
+		for _, cb := range d.cbs {
+			cb(d.msg.Topic, d.msg.Message, d.msg.From)
+		}
+	}
+	return len(deliveries), nil
+}
+
+// RenewSubscriptions re-sends SUBSCRIBE for every topic that has a callback,
+// without adding callbacks, and reports failures (unlike Resubscribe). At most
+// one renewal runs at a time, shared with PickupWait's background resubscribe:
+// ran is false if another one was already running.
+func (c *Client) RenewSubscriptions() (ran bool, err error) {
+	if !c.resubscribing.CompareAndSwap(false, true) {
+		return false, nil
+	}
+	defer c.resubscribing.Store(false)
+	return true, c.renewSubscriptions()
+}
+
+func (c *Client) renewSubscriptions() error {
+	c.mu.Lock()
+	topics := make([]string, 0, len(c.callbacks))
+	for topic := range c.callbacks {
+		topics = append(topics, topic)
+	}
+	c.mu.Unlock()
+
+	var errs []error
+	for _, topic := range topics {
+		if c.UseMQTT && c.mqttConnected {
+			token := c.mqttClient.Subscribe(topic, 0, nil)
+			token.Wait()
+			if token.Error() != nil {
+				errs = append(errs, fmt.Errorf("%s: %w", topic, token.Error()))
+			}
+			continue
+		}
+		payload := c.addAuth(url.Values{
+			"topic":  {Enc(topic)},
+			"client": {Enc(c.ClientName)},
+		})
+		resp, err := c.HTTPClient.PostForm(c.BaseURL+"/SUBSCRIBE", payload)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", topic, err))
+			continue
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			errs = append(errs, fmt.Errorf("%s: status %d", topic, resp.StatusCode))
+		}
+	}
+	return errors.Join(errs...)
 }
 
 func (c *Client) Resubscribe() {

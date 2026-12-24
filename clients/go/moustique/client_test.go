@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -227,4 +228,94 @@ func TestClient_Stats(t *testing.T) {
 	if lp, _ := stats["long_poll"].(map[string]interface{}); lp["write_errors"] != 2.0 {
 		t.Errorf("stats = %v", stats)
 	}
+}
+
+func TestClient_PickupWait_CallbackMaySubscribe(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/PICKUP" {
+			body, _ := json.Marshal(map[string][]message{"/t": {
+				{Topic: "/t", Message: "1"}, {Topic: "/t", Message: "2"}, {Topic: "/t", Message: "3"},
+			}})
+			w.Write([]byte(Enc(string(body))))
+		}
+	}))
+	defer server.Close()
+
+	u, _ := url.Parse(server.URL)
+	c := New(u.Hostname(), u.Port(), "TestClient")
+	var got []string
+	c.mu.Lock()
+	c.callbacks["/t"] = []func(topic, message, from string){func(_, m, _ string) {
+		got = append(got, m)
+		c.Subscribe("/other", func(_, _, _ string) {}) // takes c.mu
+	}}
+	c.mu.Unlock()
+
+	done := make(chan struct{})
+	go func() {
+		c.PickupWait(context.Background(), time.Second)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("PickupWait deadlocked when a callback called Subscribe")
+	}
+	if strings.Join(got, ",") != "1,2,3" {
+		t.Errorf("got %v, want 1,2,3 in order", got)
+	}
+}
+
+func TestClient_RenewSubscriptions(t *testing.T) {
+	var fail atomic.Bool
+	fail.Store(true)
+	release := make(chan struct{})
+	var block atomic.Bool
+	var subscribes atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/SUBSCRIBE" {
+			return
+		}
+		subscribes.Add(1)
+		if block.Load() {
+			<-release
+		}
+		if fail.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}
+	}))
+	defer server.Close()
+
+	u, _ := url.Parse(server.URL)
+	c := New(u.Hostname(), u.Port(), "TestClient")
+	calls := 0
+	if err := c.Subscribe("/t", func(_, _, _ string) { calls++ }); err == nil {
+		t.Fatal("Subscribe should fail")
+	}
+	if ran, err := c.RenewSubscriptions(); !ran || err == nil {
+		t.Fatalf("ran=%v err=%v, want a reported failure", ran, err)
+	}
+	fail.Store(false)
+	if ran, err := c.RenewSubscriptions(); !ran || err != nil {
+		t.Fatalf("ran=%v err=%v, want success", ran, err)
+	}
+	c.mu.Lock()
+	n := len(c.callbacks["/t"])
+	c.mu.Unlock()
+	if n != 1 {
+		t.Errorf("%d callbacks after renewals, want 1", n)
+	}
+
+	// Only one renewal at a time.
+	block.Store(true)
+	first := make(chan struct{})
+	go func() { c.RenewSubscriptions(); close(first) }()
+	for subscribes.Load() < 4 {
+		time.Sleep(time.Millisecond)
+	}
+	if ran, _ := c.RenewSubscriptions(); ran {
+		t.Error("a second renewal ran while the first was still running")
+	}
+	close(release)
+	<-first
 }
