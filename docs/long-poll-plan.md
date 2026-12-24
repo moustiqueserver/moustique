@@ -1,6 +1,23 @@
 # Plan: Long-poll för HTTP PICKUP
 
-Status: granskat förslag 2026-12-23. Ingen implementation eller driftsättning beslutad.
+Status 2026-12-24: fas 1 implementerad, inte driftsatt.
+
+- Moustique 2.1.13 (0c2b3ab): long-poll i servern, avstängt som standard
+  (`server.long_poll_max_wait: 0`). Täcks av `longpoll_test.go` (`go test -race`).
+- Go-klienten (e4aea9a): `PickupWait(ctx, wait)` (opt-in) och `Stats()`.
+  `Pickup()` är oförändrad.
+- SceneryGo 1.61.0 (84189ba): LONG_POLL_MONITOR med egen long-poll-testklient,
+  påslagen på beziers.
+- Inga skarpa klienter använder long-poll än: MESSAGE_POLLER, Sitoor och
+  Jollan (steg 3) väntar tills övervakningen har gått några dagar.
+- Avvikelser från planen nedan:
+  - STATS-nycklarna ligger nästlade under `long_poll`
+    (`long_poll.write_errors`, `long_poll.lost_messages` m.fl.), inte
+    `long_poll_write_errors`.
+  - Övervakningen mäter bara HTTP-vägen. MQTT-jämförelsen är uppskjuten.
+
+Driftsättningsordning: servern med long-poll avstängt, sedan SceneryGo, sedan
+`long_poll_max_wait: 25s`.
 Gäller Moustique (server), SceneryGo (klient) och moustique-ntfy-sailfish (Jollan).
 
 ## Bakgrund
