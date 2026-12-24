@@ -1,6 +1,7 @@
 # Plan: Long-poll för HTTP PICKUP
 
-Status 2026-12-24: fas 1 implementerad, inte driftsatt.
+Status 2026-12-24: servern driftsatt på rostock med long-poll avstängt.
+Övervakningen kör på beziers med vanlig polling på båda vägarna.
 
 - Moustique 2.1.13 (0c2b3ab): long-poll i servern, avstängt som standard
   (`server.long_poll_max_wait: 0`). Täcks av `longpoll_test.go` (`go test -race`).
@@ -16,9 +17,77 @@ Status 2026-12-24: fas 1 implementerad, inte driftsatt.
     `long_poll_write_errors`.
   - Övervakningen mäter bara HTTP-vägen. MQTT-jämförelsen är uppskjuten.
 
-Driftsättningsordning: servern med long-poll avstängt, sedan SceneryGo, sedan
-`long_poll_max_wait: 25s`.
-Gäller Moustique (server), SceneryGo (klient) och moustique-ntfy-sailfish (Jollan).
+## Åtgärdslista efter Astras kodgranskning 2026-12-24
+
+Granskade commits: `0c2b3ab`, `e4aea9a` och `84189ba`. Punkterna nedan
+gäller HTTP-piloten, inte byte av transport för skarpa klienter.
+
+### Måste åtgärdas före aktivering på rostock
+
+- [ ] **1. Registrera testmeddelandet innan det kan levereras.**
+  I SceneryGo `services/longpollmonitor/service.go` (`publishCanary`) ska
+  båda vägarnas `outstanding` få löpnummer och sändtid under `s.mu` före
+  `Publish`. Släpp låset före nätanropet. I dag kan `handleCanary` annars
+  ignorera en snabb leverans och senare rapportera en falsk förlust.
+  Vid publiceringsfel: ta bort kvarvarande poster för löpnumret, räkna
+  publiceringsfelet separat och hantera redan mottagna svar konsekvent.
+  **Test:** låt en fejkad `Publish` anropa mottagaren innan den returnerar.
+  Kontrollera att leveransen räknas exakt en gång och inte ger Problem efter
+  två minuter. Prova även publiceringsfel med och utan tidig leverans.
+- [ ] **2. Lämna kön orörd vid känt avbrott.**
+  I Moustique `longpoll.go` (`PickupWait`) kan `select` välja signalen
+  eller timern trots att `done` eller `ctx.Done()` också är redo. Avbrottet
+  kan också komma medan anropet väntar på `b.mu`. Kontrollera avbrott
+  icke-blockerande under låset direkt före köuttag, även på direktvägarna
+  för positiv `wait`. Behåll identitetskontrollen och frigör varje reserverad
+  plats exakt en gång. Vid avbrott får varken kö, systemmarkör eller
+  engångsbegäran om återprenumeration förbrukas.
+  **Test:** håll `b.mu`, köa och signalera, stäng `done` innan låset släpps.
+  Prova även avbruten kontext och redan köat meddelande. Nästa PICKUP ska
+  få meddelandet exakt en gång, utan läckta väntare. Detta skyddar inte
+  mot avbrott som blir kända först efter köuttaget.
+
+### Övriga rekommenderade åtgärder
+
+- [ ] **3. Undvik dubbla callbacks vid prenumerationsfel.** Go-klientens
+  `Subscribe` registrerar callback före nätanropet. Låt inte monitorns
+  `subscribeLongPoll` lägga till samma callback vid varje nytt försök.
+  Bevara stöd för flera avsiktliga prenumeranter. Testa två misslyckade
+  försök följda av ett lyckat: en leverans ska ge noll dubbletter.
+- [ ] **4. Kör inte callbacks under klientlåset.** I `clients/go/moustique/client.go`
+  (`PickupWait`), kopiera aktuella callbacks under `c.mu`, släpp låset och
+  anropa dem sedan. Testa en callback som själv anropar `Subscribe` utan
+  att låsa sig. Behåll leveransordningen inom ett topic.
+- [ ] **5. Återställ testklientens prenumeration även efter misslyckad
+  engångssignal.** Lägg till periodisk återprenumeration för testklienten,
+  samordnad med `PickupWait` så att bara en återprenumeration kör åt gången.
+  Avsluta vid stopp. Testa att leveransen återupptas utan omstart eller ny
+  serversignal när första återprenumerationen misslyckas.
+- [ ] **6. Räkna skrivfel även vid direkt leverans.** I `server.go`
+  (`handleLongPollPickup`) missar villkoret `waited > 0` redan köade
+  meddelanden. Testa misslyckad skrivning både direkt och efter väntan:
+  `long_poll.write_errors` ska öka en gång och `long_poll.lost_messages`
+  med antalet meddelanden. Tomma svar ska inte ge förlustlarm.
+- [ ] **7. Begränsa monitorns historik.** Rensa `lostSeqs` och `received`
+  utifrån ett fast fönster av skickade löpnummer, även när inga svar kommer.
+  Testa ett avbrott längre än fönstret. Rensning får inte påverka
+  totalräknarna eller stänga Problem. Endast kvittering stänger ett Problem.
+- [ ] **8. Skydda `broker.serveTime`.** Den befintliga uppdateringen i
+  `server.go` (`handleRequest`) saknar lås. Synkronisera läsning och skrivning
+  med `b.mu` och fortsätt dra av väntetiden. Testa parallella HTTP-anrop
+  och STATS genom `handleRequest` med `-race`; TCP-testet som anropar
+  `handlePickup` direkt passerar inte den här koden.
+
+### Kontroll före aktivering
+
+Kör `go test -race .` i Moustique, `go test -race ./moustique` i
+`Moustique/clients/go` och `go test -race ./services/longpollmonitor` i
+SceneryGo med den uppdaterade klientversionen. Uppdatera respektive
+`main.go` vid kodändringar. Driftsätt rättningarna efter godkännande och
+kontrollera baslinjen på `/mushroom/status/longpoll_monitor/beziers/node`
+och `/mushroom/status/longpoll_monitor/beziers/longpoll` (gemener).
+Först därefter: aktivera `server.long_poll_max_wait: 25s` efter godkännande.
+Endast testklienten ska använda `wait` under piloten.
 
 ## Bakgrund
 
