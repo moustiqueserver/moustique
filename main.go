@@ -20,7 +20,7 @@ const (
 	DefaultTimeout = 5 * time.Second
 )
 
-var version = "2.1.12"
+var version = "2.1.13"
 
 func main() {
 	configPath := flag.String("config", "config.yaml", "Path to config file")
@@ -143,6 +143,10 @@ func main() {
 		logger.Fatalf("Failed to create server: %v", err)
 	}
 	server.brokerManager.SetClientInactiveTimeout(config.Server.ClientInactiveTimeout)
+	server.longPollMaxWait = config.Server.LongPollMaxWait.Truncate(time.Second)
+	if server.longPollMaxWait > 0 {
+		logger.Printf("Long-poll PICKUP enabled, max wait %s", server.longPollMaxWait)
+	}
 
 	// Handle list users
 	if *listUsers {

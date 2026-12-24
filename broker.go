@@ -24,6 +24,9 @@ type Message struct {
 	Subscribers         map[string]bool `json:"subscribers"`
 	IP                  string          `json:"ip"`
 	Posters             map[string]bool `json:"posters,omitempty"`
+	// seq orders system messages; second-resolution UpdatedTime can't tell
+	// apart a message published in the same second as a PICKUP.
+	seq uint64
 }
 
 // Client represents a connected subscriber
@@ -39,6 +42,8 @@ type Client struct {
 	Type                     string `json:"Type"` // "http" or "mqtt"
 	MQTTClientID             string `json:"MQTTClientID,omitempty"`
 	AboutMe                  string `json:"AboutMe,omitempty"` // Client's self-description
+	// systemCursor is the highest system message seq this client has been given.
+	systemCursor uint64
 }
 
 // Provider tracks message posters
@@ -113,6 +118,15 @@ type Broker struct {
 	// one-shot resubscribe so it re-registers instead of polling an empty
 	// queue until its own periodic resubscribe.
 	kicked map[string]int64
+	// systemSeq numbers system messages (see Message.seq).
+	systemSeq uint64
+	// waiters: client name -> its current long-poll PICKUP (see longpoll.go).
+	waiters map[string]*pickupWaiter
+	// lpActive counts long-poll calls still blocked, including superseded
+	// ones on their way out; lpMaxWaiters caps it.
+	lpActive     int
+	lpMaxWaiters int
+	lp           longPollStats
 }
 
 // NewBroker creates a new message broker
@@ -153,6 +167,8 @@ func NewBroker(logger *log.Logger, db *Database, debug bool, fail2banJail string
 		startedTime:         time.Now().Unix(),
 		mqttClients:         make(map[string]chan *Message),
 		kicked:              make(map[string]int64),
+		waiters:             make(map[string]*pickupWaiter),
+		lpMaxWaiters:        maxLongPollWaitersPerBroker,
 	}
 }
 
@@ -223,6 +239,7 @@ func (b *Broker) SubscribeWithType(topic, clientName, ip, clientType, mqttClient
 			LatestPickup:             now,
 			LatestPickupNiceDatetime: formatNiceDateTime(now),
 			LatestSystemPickup:       now,
+			systemCursor:             b.systemSeq,
 			RequestCounter:           0,
 			IP:                       ip,
 			Type:                     clientType,
@@ -386,7 +403,10 @@ func (b *Broker) PublishSystemMessage(topic, message string) {
 		IP:                  "127.0.0.1",
 	}
 
+	b.systemSeq++
+	msg.seq = b.systemSeq
 	b.systemMessageQueue[topic] = append(b.systemMessageQueue[topic], msg)
+	b.signalAllWaitersLocked()
 
 	if b.debug {
 		b.logger.Printf("Published system message to topic: %s", topic)
@@ -429,18 +449,28 @@ func (b *Broker) PublishEvent(topic, message string) {
 	}
 }
 
-// Pickup retrieves messages for a client
+// Pickup retrieves messages for a client. It also ends any long-poll PICKUP
+// the same client still has waiting: there is one consumer per client name.
 func (b *Broker) Pickup(clientName, ip string) (map[string][]*Message, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
+	b.countPickupLocked()
+	b.supersedeWaiterLocked(clientName)
+	return b.takeLocked(clientName, ip), nil
+}
+
+func (b *Broker) countPickupLocked() {
 	b.pickupCount++
 	if b.minutePickupCountTimestamp == 0 || time.Now().Unix()-b.minutePickupCountTimestamp > 60 {
 		b.minutePickupCountTimestamp = time.Now().Unix()
 		b.minutePickupCount = 0
 	}
 	b.minutePickupCount++
+}
 
+// takeLocked empties clientName's queues into the PICKUP result. Caller holds b.mu.
+func (b *Broker) takeLocked(clientName, ip string) map[string][]*Message {
 	normalMessages := b.messageQueue[clientName]
 
 	b.messageQueue[clientName] = make(map[string][]*Message)
@@ -489,7 +519,7 @@ func (b *Broker) Pickup(clientName, ip string) (map[string][]*Message, error) {
 		}
 	}
 
-	return result, nil
+	return result
 }
 
 // GetValue retrieves a stored value by key
@@ -672,6 +702,7 @@ func (b *Broker) GetStats() map[string]interface{} {
 		"goroutines":           numGoroutines,
 		"average_request_time": b.serveTime / float64(b.requestCount),
 		"values":               valuesCount,
+		"long_poll":            b.longPollStatsLocked(),
 		"clients": map[string]interface{}{
 			"subscribers": len(b.messageQueue),
 			"posters":     len(b.providers),
@@ -777,13 +808,14 @@ func (b *Broker) getSystemMessages(clientName string) map[string][]*Message {
 		return b.systemMessageQueue
 	}
 
-	getThoseNewerThan := client.LatestSystemPickup
+	cursor := client.systemCursor
+	client.systemCursor = b.systemSeq
 	client.LatestSystemPickup = time.Now().Unix()
 
 	for topic, messages := range b.systemMessageQueue {
 		var deliver []*Message
 		for _, msg := range messages {
-			if msg.UpdatedTime > getThoseNewerThan {
+			if msg.seq > cursor {
 				deliver = append(deliver, msg)
 			}
 		}
@@ -853,6 +885,9 @@ func (b *Broker) kickInactiveClients() {
 	for clientName, client := range b.clients {
 		if b.hasActiveMQTTLocked(client) {
 			continue // connected MQTT clients never call PICKUP; mochi handles their liveness
+		}
+		if b.waiters[clientName] != nil {
+			continue // blocked in a long-poll PICKUP right now
 		}
 		if now-client.LatestPickup > int64(b.messageQueueTimeout.Seconds()) {
 			// Collect info for later event publishing
@@ -1453,6 +1488,7 @@ func (b *Broker) deliverLocked(clientName, wildcardTopic string, msg *Message) {
 		b.messageQueue[clientName] = make(map[string][]*Message)
 	}
 	b.messageQueue[clientName][wildcardTopic] = append(b.messageQueue[clientName][wildcardTopic], msg)
+	b.signalWaiterLocked(clientName)
 }
 
 // RegisterMQTTClient registers an MQTT client and returns its message channel.

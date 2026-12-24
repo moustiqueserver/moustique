@@ -36,6 +36,9 @@ type ServerConfig struct {
 	// ClientInactiveTimeout: an HTTP client that hasn't done PICKUP for this
 	// long is kicked (subscriptions and queued messages dropped). 0 = 15m.
 	ClientInactiveTimeout time.Duration `yaml:"client_inactive_timeout"`
+	// LongPollMaxWait caps PICKUP's optional wait parameter (whole seconds).
+	// 0 or unset = long-poll off: wait is ignored and PICKUP answers at once.
+	LongPollMaxWait time.Duration `yaml:"long_poll_max_wait"`
 }
 
 // DatabaseConfig represents database configuration

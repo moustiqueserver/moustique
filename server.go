@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
@@ -525,6 +526,9 @@ type Server struct {
 	maxTopicLength       int
 	maxMessageSize       int64
 	neverBan             *neverBanList
+	// longPollMaxWait caps PICKUP's wait parameter; 0 = long-poll off (wait ignored).
+	longPollMaxWait time.Duration
+	ctx             context.Context
 }
 
 // NewServer creates a new HTTP server
@@ -709,6 +713,7 @@ func (s *Server) GetSystemEventsBroker() *Broker {
 
 // Start starts the HTTP server
 func (s *Server) Start(ctx context.Context) error {
+	s.ctx = ctx
 	// Initialize broker manager with context and create default broker if needed
 	if err := s.brokerManager.InitializeDefault(ctx, s.allowPublic); err != nil {
 		return fmt.Errorf("failed to initialize broker manager: %w", err)
@@ -1161,10 +1166,12 @@ func (s *Server) handleRequest(conn net.Conn, req *http.Request, peerHost string
 	broker.minuteRequestCount++
 	broker.mu.Unlock()
 
+	var waited time.Duration // long-poll wait, kept out of serve time
+
 	// Route to specific handler
 	switch path {
 	case "PICKUP":
-		s.handlePickup(conn, params, peerHost, broker)
+		waited = s.handlePickup(conn, params, peerHost, broker)
 	case "POST":
 		s.handlePost(conn, params, peerHost, broker)
 	case "SUBSCRIBE":
@@ -1231,30 +1238,81 @@ func (s *Server) handleRequest(conn net.Conn, req *http.Request, peerHost string
 	}
 
 	// Track serve time for broker stats
-	elapsed := float64(time.Since(start).Nanoseconds()) / 1e6
+	elapsed := float64((time.Since(start) - waited).Nanoseconds()) / 1e6
 	broker.serveTime += elapsed
 }
 
 // Handler methods
 
-func (s *Server) handlePickup(conn net.Conn, params map[string]string, peerHost string, broker *Broker) {
+func (s *Server) handlePickup(conn net.Conn, params map[string]string, peerHost string, broker *Broker) time.Duration {
 	client := params["client"]
 	if client == "" {
 		if s.debug {
 			s.logger.Printf("PICKUP request missing client parameter")
 		}
 		s.sendNotFound(conn)
-		return
+		return 0
+	}
+
+	if s.longPollMaxWait > 0 && params["wait"] != "" && params["wait"] != "0" {
+		return s.handleLongPollPickup(conn, params["wait"], client, peerHost, broker)
 	}
 
 	messages, err := broker.Pickup(client, peerHost)
 	if err != nil {
 		s.sendError(conn, err)
-		return
+		return 0
 	}
 
 	s.sendJSON(conn, messages)
+	return 0
 }
+
+// handleLongPollPickup serves PICKUP with wait=<seconds>. See longpoll.go.
+func (s *Server) handleLongPollPickup(conn net.Conn, waitParam, client, peerHost string, broker *Broker) time.Duration {
+	secs, err := strconv.ParseUint(waitParam, 10, 32)
+	if err != nil {
+		s.sendBadRequest(conn)
+		return 0
+	}
+	wait := s.longPollMaxWait
+	if maxSecs := uint64(s.longPollMaxWait / time.Second); secs < maxSecs {
+		wait = time.Duration(secs) * time.Second
+	}
+
+	// handleConnection's deadline (server.timeout) is far shorter than the wait.
+	if err := conn.SetDeadline(time.Now().Add(wait + longPollWriteMargin)); err != nil {
+		return 0
+	}
+
+	// The request has been read and responses are Connection: close, so the
+	// client sends nothing more: a read returning means it hung up.
+	done := make(chan struct{})
+	go func() {
+		var b [1]byte
+		if _, err := conn.Read(b[:]); err != nil {
+			if ne, ok := err.(net.Error); ok && ne.Timeout() {
+				return
+			}
+			close(done)
+		}
+	}()
+
+	ctx := s.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	messages, waited := broker.PickupWait(ctx, done, client, peerHost, wait)
+	if err := s.writeJSON(conn, messages); err != nil && waited > 0 {
+		if n := countMessages(messages); n > 0 {
+			broker.RecordLongPollWriteError(client, n)
+		}
+	}
+	return waited
+}
+
+// longPollWriteMargin is the time left to write the answer after a full wait.
+const longPollWriteMargin = 5 * time.Second
 
 // validateInput validates topic and message inputs
 func (s *Server) validateInput(topic, message string) error {
@@ -2384,6 +2442,31 @@ func (s *Server) sendJSON(conn net.Conn, data interface{}) {
 	fmt.Fprintf(conn, "Content-Length: %d\r\n", len(encoded))
 	fmt.Fprintf(conn, "\r\n")
 	fmt.Fprintf(conn, "%s", encoded)
+}
+
+// writeJSON is sendJSON as a single write whose error is returned.
+func (s *Server) writeJSON(conn net.Conn, data interface{}) error {
+	jsonData, err := json.Marshal(data)
+	if err != nil {
+		s.sendError(conn, err)
+		return err
+	}
+
+	encoded := encodeROT13Base64(string(jsonData))
+
+	var buf bytes.Buffer
+	fmt.Fprintf(&buf, "HTTP/1.1 200 OK\r\n")
+	fmt.Fprintf(&buf, "Access-Control-Allow-Origin: *\r\n")
+	fmt.Fprintf(&buf, "Access-Control-Allow-Methods: GET, POST, PUT, DELETE, OPTIONS\r\n")
+	fmt.Fprintf(&buf, "Access-Control-Allow-Headers: Content-Type, Authorization\r\n")
+	fmt.Fprintf(&buf, "Access-Control-Max-Age: 86400\r\n")
+	fmt.Fprintf(&buf, "Connection: close\r\n")
+	fmt.Fprintf(&buf, "Content-Type: text/plain; charset=utf-8\r\n")
+	fmt.Fprintf(&buf, "Content-Length: %d\r\n", len(encoded))
+	fmt.Fprintf(&buf, "\r\n")
+	buf.WriteString(encoded)
+	_, err = conn.Write(buf.Bytes())
+	return err
 }
 
 // sendPlainJSON sends plain JSON (without ROT13+base64 encoding) for API endpoints
