@@ -88,6 +88,10 @@ Gäller Moustique (server), SceneryGo (klient) och moustique-ntfy-sailfish (Joll
      tillgängliga filbeskrivare så att väntande PICKUP aldrig svälter ut
      `POST`/`GETVAL`/`SUBSCRIBE` med `503`. Vid fullt: vanlig PICKUP.
      Frigör platser på alla utvägar.
+   - Kontrollera skrivfelet från svaret efter en long-poll (`sendJSON` ignorerar det
+     i dag). Logga klientnamn och antal förlorade meddelanden, och räkna dem i
+     `STATS` (t.ex. `long_poll_write_errors`, `long_poll_lost_messages`) så att
+     SceneryGo:s övervakning kan läsa dem.
    - Räkna inte in long-poll-väntetiden i `broker.serveTime` (`server.go:1235`),
      annars skjuter `average_request_time` i `STATS`/web-admin i höjden till
      flera sekunder när få anrop väntar upp till 25 s.
@@ -142,6 +146,8 @@ Gäller Moustique (server), SceneryGo (klient) och moustique-ntfy-sailfish (Joll
   egen PICKUP var 2 s på delad klient. Den skulle avbryta MESSAGE_POLLER.
   Låt en gemensam ägare sköta hämtningen i long-poll-läge; behåll Sitoors
   reservloop när MESSAGE_POLLER saknas. Testa båda fallen och lägesbyte.
+  Konkret: Sitoor hoppar över sin egen PICKUP när MESSAGE_POLLER körs på noden
+  och fortsätter som i dag annars. Det är en ändring på några rader.
 - **Watchdog:** `services/builtin.go:messagePollerService` skickar
   `WATCHDOG=1` först efter `s.Tick()`. `clients/go/moustique/client.go:Pickup`
   kör dessutom `Resubscribe()` synkront vid serversignal, trots att
@@ -150,6 +156,9 @@ Gäller Moustique (server), SceneryGo (klient) och moustique-ntfy-sailfish (Joll
   Testa långsam omprenumeration och timeout mot faktisk `WatchdogSec`.
   Budgetera även callbacks och backoff. Skicka inte livstecken från en
   fristående timer som kan dölja en fastlåst pollare.
+  Konkret: i Go-biblioteket startar `Pickup()` resubscribe i en goroutine, högst
+  en åt gången. Ett PICKUP-anrop tar då som mest `wait + HTTP-marginal`
+  (25 + 10 s), alltså under `WatchdogSec=60`.
 - **Reserv:**
   - Kontrollera HTTP-status, läsfel och avkodning. Dagens `Pickup` kan
     returnera `nil` vid trasig JSON. Skilj fel från ett giltigt tomt svar.
@@ -185,12 +194,53 @@ Gäller Moustique (server), SceneryGo (klient) och moustique-ntfy-sailfish (Joll
   inte att en mobilanslutning överlever.
 - Vid fel: vanlig poll som reserv.
 
+## Övervakning: tjänsten LONG_POLL_MONITOR i SceneryGo
+
+Byggs och driftsätts **innan** long-poll slås på någonstans, så att vi har en
+mätning av dagens läge att jämföra med.
+
+- **Tjänst i SceneryGo**, `LONG_POLL_MONITOR` med `WithRunAt` för en nod (förslag:
+  beziers). Problem raisas och rensas med `pkg/attention` (`Reporter.Raise` och
+  `Reporter.Clear`), samma mönster som `topicwatcher` och `sonoffclient`.
+- **Nodens egen leverans:**
+  - Publicerar ett numrerat meddelande (löpnummer och tidsstämpel) var 30 s till
+    `/monitor/longpoll/<nod>` och prenumererar på det via nodens vanliga klient.
+    Meddelandena går alltså samma väg som all annan trafik, med long-poll om
+    brytaren är på.
+  - Upptäcker luckor, dubbletter och fördröjning.
+  - Ett meddelande räknas som förlorat först när det är så gammalt att en fördröjd
+    leverans är utesluten (t.ex. 2 min).
+- **Jollans leverans:**
+  - Jollan har en separat mottagare: moustique-mon (`tools/moustique-mon.py`) med en
+    ny long-poll-väg som läge.
+  - SceneryGo-tjänsten publicerar de numrerade meddelandena till `/monitor/jolla`.
+    moustique-mon har redan `publish` för samma sak, så logiken flyttas till tjänsten.
+  - Jollan rapporterar senast mottagna löpnummer och antal luckor med PUTVAL till
+    `/mushroom/status/<namn>`.
+  - Tjänsten jämför det med vad den har publicerat. Telefonen kan sova i upp till
+    ~6 min, så toleransen måste vara större än för noden.
+- **Serversidan:** tjänsten läser `long_poll_write_errors` och
+  `long_poll_lost_messages` från `STATS` en gång per minut och reagerar på ökningar.
+- **Problem:**
+  - Konstaterad förlust raisar `LONG_POLL_LOSS_<KLIENT>`
+    (`<KLIENT>` = nodnamn eller `JOLLA`) med antal, tidpunkter och vilken väg.
+  - Ökade skrivfel på servern raisar `LONG_POLL_WRITE_ERRORS`.
+  - Uteblivna rapporter från Jollan i över 1 h raisar en Warning, inget Problem,
+    eftersom telefonen kan vara avstängd.
+  - Ett Problem rensas automatiskt efter 24 h utan nya fel. Detaljerna sparas i
+    loggen. Diskutera om automatisk rensning är rätt, eller om ett Problem ska stå
+    kvar tills det kvitteras.
+- **Batteri på Jollan:** en long-poll-väg i moustique-mon håller telefonen vaken mer.
+  Kör den bara under piloten (några dagar) och stäng sedan av den. Själva ntfyd
+  påverkas inte av övervakningen.
+
 ## Risker och öppna frågor
 
 - **Tappade svar:** även en anslutning som dött under väntan kan se aktiv
   ut när servern tömmer kön. `sendJSON` kontrollerar inte skrivfel.
   Registrera sådana fel, men en lyckad skrivning bevisar inte mottagning.
   Återköa inte blint: klienten kan redan ha hunnit utföra en åtgärd.
+  Upptäcks av LONG_POLL_MONITOR (se ovan).
 - **Resurser:** en goroutine och en öppen fd per väntande klient. Taket ovan
   begränsar det.
 - **Rå `net.Conn`-server:** att upptäcka att klienten stängt under väntan kräver
